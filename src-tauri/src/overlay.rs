@@ -71,6 +71,10 @@ pub struct Session {
     pub previous_app_pid: Option<i32>,
 }
 
+/// Last magnifier redraw (ms epoch): the per-event monitor is throttled to
+/// ~30 updates/s, because everything it does runs inline with event delivery.
+static MAG_LAST_UPDATE: AtomicU64 = AtomicU64::new(0);
+
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
 /// True between "hotkey pressed" and "pixels are in", so a double press
 /// cancels instead of starting a second capture.
@@ -863,6 +867,17 @@ fn magnifier_track(app: &AppHandle, event: &NSEvent) {
         hide_magnifiers();
         return;
     };
+    // The monitor runs inline with event delivery: everything below delays
+    // the pointermove the overlay webview is still waiting for. A 120 Hz
+    // pointer stream pays the zoom patch, the NSImage rebuild and two view
+    // moves on every event, and the selection box visibly trails the cursor
+    // during a drag. Cap the magnifier at ~30 updates/s; the events in
+    // between pass through untouched and the magnifier holds its last frame.
+    let now = crate::util::now_ms() as u64;
+    if now.saturating_sub(MAG_LAST_UPDATE.load(Ordering::Relaxed)) < 30 {
+        return;
+    }
+    MAG_LAST_UPDATE.store(now, Ordering::Relaxed);
     let state = app.state::<AppState>();
     let zoomed = {
         let session = lock(&state.session);
