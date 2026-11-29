@@ -29,7 +29,8 @@
       "icons/icon.ico"
     ],
     "macOS": {
-      "minimumSystemVersion": "14.0"
+      "minimumSystemVersion": "14.0",
+      "signingIdentity": "Apple Development: 1059960533@qq.com (P9W3PZVA7K)"
     },
     "createUpdaterArtifacts": true
   },
