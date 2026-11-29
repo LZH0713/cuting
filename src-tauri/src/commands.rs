@@ -69,10 +69,10 @@ pub fn selection_start(app: AppHandle, label: String, x: f64, y: f64) {
 
 /// The drag moved: convert to desktop coordinates and broadcast.
 #[tauri::command]
-pub fn selection_move(app: AppHandle, label: String, x: f64, y: f64) {
+pub fn selection_move(app: AppHandle, label: String, x: f64, y: f64, w: f64, h: f64) {
     if let Some(monitor_id) = overlay::monitor_id_from_label(&label) {
         if let Some(origin) = overlay::frame(&app, monitor_id).map(|f| f.monitor.rect) {
-            let rect = Rect::new(origin.x + x, origin.y + y, 0.0, 0.0);
+            let rect = Rect::new(origin.x + x, origin.y + y, w, h);
             overlay::broadcast_selection(&app, Some(rect), &label);
         }
     }
@@ -80,10 +80,10 @@ pub fn selection_move(app: AppHandle, label: String, x: f64, y: f64) {
 
 /// The drag ended: broadcast the final rectangle.
 #[tauri::command]
-pub fn selection_end(app: AppHandle, label: String, x: f64, y: f64) {
+pub fn selection_end(app: AppHandle, label: String, x: f64, y: f64, w: f64, h: f64) {
     if let Some(monitor_id) = overlay::monitor_id_from_label(&label) {
         if let Some(origin) = overlay::frame(&app, monitor_id).map(|f| f.monitor.rect) {
-            let rect = Rect::new(origin.x + x, origin.y + y, 0.0, 0.0);
+            let rect = Rect::new(origin.x + x, origin.y + y, w, h);
             overlay::broadcast_selection(&app, Some(rect), &label);
         }
     }

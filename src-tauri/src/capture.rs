@@ -166,15 +166,31 @@ pub fn active_displays() -> Vec<MonitorInfo> {
     ids[..(count as usize).min(ids.len())].iter().map(|&id| monitor_info(id)).collect()
 }
 
+/// Swap `(pw, ph)` when `CGDisplayBounds` is rotated (90°/270°) relative to
+/// the unrotated pixel dimensions reported by `CGDisplayMode`.
+fn align_pixel_dims(bounds_w: f64, bounds_h: f64, pw: u32, ph: u32) -> (u32, u32) {
+    if pw > 0 && ph > 0 && pw != ph && bounds_w != bounds_h && (bounds_w > bounds_h) != (pw > ph) {
+        (ph, pw)
+    } else {
+        (pw, ph)
+    }
+}
+
 fn monitor_info(id: CGDirectDisplayID) -> MonitorInfo {
     let bounds = CGDisplayBounds(id);
     let mode = CGDisplayCopyDisplayMode(id);
     // Pixels per point from the display mode. On HiDPI modes the pixel size is
     // the real framebuffer, so the ratio is the backing scale factor.
     let (pw, ph, scale) = mode.as_deref().map_or((0, 0, 1.0), |m| {
-        let (pw, ph) = (CGDisplayMode::pixel_width(Some(m)), CGDisplayMode::pixel_height(Some(m)));
+        let (raw_pw, raw_ph) = (CGDisplayMode::pixel_width(Some(m)) as u32, CGDisplayMode::pixel_height(Some(m)) as u32);
+        let (pw, ph) = align_pixel_dims(bounds.size.width, bounds.size.height, raw_pw, raw_ph);
         let w = CGDisplayMode::width(Some(m));
-        (pw as u32, ph as u32, if w > 0 { pw as f64 / w as f64 } else { 1.0 })
+        let logical_w = if w > 0 && (bounds.size.width > bounds.size.height) == (raw_pw > raw_ph) {
+            w as f64
+        } else {
+            bounds.size.width.max(1.0)
+        };
+        (pw, ph, pw as f64 / logical_w)
     });
     MonitorInfo {
         id,
@@ -1042,5 +1058,18 @@ mod tests {
         // 90·128/255 + 1·127/255 + rounding ≈ 45.
         assert_eq!(out[8], ((90 * 128 + 1 * 127 + 127) / 255) as u8);
         assert_eq!(out[11], 255);
+    }
+
+    #[test]
+    fn align_pixel_dims_handles_rotation_and_edge_cases() {
+        // Landscape display with landscape mode pixels: unchanged.
+        assert_eq!(align_pixel_dims(1920.0, 1080.0, 3840, 2160), (3840, 2160));
+        // Portrait rotated display (bounds 1080x1920) where CGDisplayMode still reports 3840x2160: swapped.
+        assert_eq!(align_pixel_dims(1080.0, 1920.0, 3840, 2160), (2160, 3840));
+        // Portrait rotated display where CGDisplayMode already reports 2160x3840: unchanged.
+        assert_eq!(align_pixel_dims(1080.0, 1920.0, 2160, 3840), (2160, 3840));
+        // Square and zero dims: unchanged.
+        assert_eq!(align_pixel_dims(1000.0, 1000.0, 2000, 2000), (2000, 2000));
+        assert_eq!(align_pixel_dims(1080.0, 1920.0, 0, 0), (0, 0));
     }
 }

@@ -25,6 +25,7 @@ export interface StartPayload {
   /** This display's global origin (desktop CSS). */
   x: number;
   y: number;
+  monitorId: number;
   mode: Mode;
   /** Physical pixels per CSS pixel. */
   scale: number;

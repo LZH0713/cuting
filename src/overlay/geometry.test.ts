@@ -37,6 +37,14 @@ describe('applyDrag — 新建选区', () => {
     const r = applyDrag(drag('new', -50, -50, rect(0, 0, 0, 0)), 60, 80, 1000, 800);
     expect(r).toEqual(rect(0, 0, 60, 80));
   });
+
+  it('4K 显示器右侧区域可正常框选（不会受限于左侧）', () => {
+    const r4k = applyDrag(drag('new', 2100, 300, rect(0, 0, 0, 0)), 3600, 1800, 3840, 2160);
+    expect(r4k).toEqual(rect(2100, 300, 1500, 1500));
+
+    const rScaled = applyDrag(drag('new', 1950, 200, rect(0, 0, 0, 0)), 2500, 1200, 2560, 1440);
+    expect(rScaled).toEqual(rect(1950, 200, 550, 1000));
+  });
 });
 
 describe('applyDrag — 移动', () => {

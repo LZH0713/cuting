@@ -35,7 +35,7 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
 use crate::capture::{self, Frame};
 use crate::clog;
-use crate::geo::{cg_rect, Rect, WinRect};
+use crate::geo::{cg_rect, MonitorInfo, Rect, WinRect};
 use crate::util::lock;
 use crate::AppState;
 
@@ -297,21 +297,20 @@ pub(crate) fn present(app: &AppHandle, mode: Mode, frames: Vec<Frame>, previous_
 
 fn present_inner(app: &AppHandle, mode: Mode, frames: Vec<Frame>, previous_app_pid: Option<i32>, activate: bool) {
     let session_id = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
-    let mut shown = 0usize;
+    let mut ready: Vec<(String, StartPayload)> = Vec::with_capacity(frames.len());
     for frame in &frames {
-        match ensure_overlay_window(app, frame.monitor.id) {
+        match ensure_overlay_window(app, &frame.monitor) {
             Ok(window) => {
                 if let Err(e) = prepare_overlay(&window, frame) {
                     clog!("overlay for display {}: {e}", frame.monitor.id);
                     continue;
                 }
-                let _ = window.emit("capture-start", payload_for(session_id, mode, frame));
-                shown += 1;
+                ready.push((window.label().to_string(), payload_for(session_id, mode, frame)));
             }
             Err(e) => clog!("overlay for display {}: {e}", frame.monitor.id),
         }
     }
-    if shown == 0 {
+    if ready.is_empty() {
         // Nothing is on screen, so there must be no session either —
         // otherwise the next hotkey press would just "cancel" an invisible one.
         alert(app, "截图失败", "无法显示截图覆盖层，请查看日志后重试".to_string());
@@ -323,6 +322,9 @@ fn present_inner(app: &AppHandle, mode: Mode, frames: Vec<Frame>, previous_app_p
     };
     let state = app.state::<AppState>();
     *lock(&state.session) = Some(Session { id: session_id, mode, frames, desktop, previous_app_pid });
+    for (label, payload) in ready {
+        let _ = app.emit_to(&label, "capture-start", payload);
+    }
     if activate {
         show_overlays(app);
     } else {
@@ -385,7 +387,7 @@ fn show_overlays(app: &AppHandle) {
 fn hide_overlays(app: &AppHandle) {
     for (label, window) in app.webview_windows() {
         if monitor_id_from_label(&label).is_some() {
-            let _ = window.emit("capture-end", ());
+            let _ = app.emit_to(&label, "capture-end", ());
             if let Some(ns) = ns_window(&window) {
                 ns.orderOut(None);
             }
@@ -572,7 +574,7 @@ pub fn prewarm(app: &AppHandle) {
         return;
     }
     for monitor in monitors {
-        if let Err(e) = ensure_overlay_window(app, monitor.id) {
+        if let Err(e) = ensure_overlay_window(app, &monitor) {
             clog!("{e}");
         }
     }
@@ -606,8 +608,8 @@ pub fn install_display_reconfiguration(app: &AppHandle) {
 }
 
 /// Create the hidden overlay window for a display, or return the existing one.
-fn ensure_overlay_window(app: &AppHandle, monitor_id: u32) -> Result<WebviewWindow, String> {
-    let label = overlay_label(monitor_id);
+fn ensure_overlay_window(app: &AppHandle, monitor: &MonitorInfo) -> Result<WebviewWindow, String> {
+    let label = overlay_label(monitor.id);
     if let Some(window) = app.get_webview_window(&label) {
         return Ok(window);
     }
@@ -628,6 +630,7 @@ fn ensure_overlay_window(app: &AppHandle, monitor_id: u32) -> Result<WebviewWind
         .map_err(|e| format!("创建覆盖层窗口失败：{e}"))?;
     if let Some(ns) = ns_window(&window) {
         configure_overlay(&ns);
+        ns.setFrame_display(to_ns_rect(&monitor.rect), false);
     }
     Ok(window)
 }
@@ -650,10 +653,17 @@ fn prepare_overlay(window: &WebviewWindow, frame: &Frame) -> Result<(), String> 
     let mtm = MainThreadMarker::new().ok_or("prepare_overlay must run on the main thread")?;
     let ns = ns_window(window).ok_or("覆盖层窗口尚未就绪")?;
     configure_overlay(&ns);
-    ns.setFrame_display(to_ns_rect(&frame.monitor.rect), false);
+    let target = to_ns_rect(&frame.monitor.rect);
+    ns.setFrame_display(target, true);
 
     let webview = webview_ns_view(&ns).ok_or("覆盖层的网页视图尚未就绪")?;
     let view = frozen_view(mtm, &ns, &webview, window.label());
+    let bounds = ns
+        .contentView()
+        .map(|c| c.bounds())
+        .unwrap_or_else(|| cg_rect(0.0, 0.0, target.size.width, target.size.height));
+    webview.setFrame(bounds);
+    view.setFrame(bounds);
     let image = NSImage::initWithCGImage_size(
         NSImage::alloc(),
         &frame.cg_image(),
@@ -661,6 +671,25 @@ fn prepare_overlay(window: &WebviewWindow, frame: &Frame) -> Result<(), String> 
     );
     view.setImage(Some(&image));
     ensure_magnifier(mtm, &ns, &webview, window.label());
+    let ns_frame = ns.frame();
+    let web_frame = webview.frame();
+    clog!(
+        "overlay {} ready: display {}x{}@({},{}) px={}x{} scale={} win={}x{}@({},{}) web={}x{}",
+        window.label(),
+        frame.monitor.rect.w,
+        frame.monitor.rect.h,
+        frame.monitor.rect.x,
+        frame.monitor.rect.y,
+        frame.width,
+        frame.height,
+        frame.scale(),
+        ns_frame.size.width,
+        ns_frame.size.height,
+        ns_frame.origin.x,
+        ns_frame.origin.y,
+        web_frame.size.width,
+        web_frame.size.height,
+    );
     Ok(())
 }
 
@@ -1001,7 +1030,7 @@ pub fn show_result(app: &AppHandle, payload: serde_json::Value, anchor: Option<(
             }
             let _ = window.set_focus();
         }
-        let _ = window.emit("show-result", ());
+        let _ = handle.emit_to(RESULT_LABEL, "show-result", ());
     });
 }
 

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import { type UnlistenFn } from '@tauri-apps/api/event';
+import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 import { call, type AppInfo, type LangInfo, type ResultPayload, type Translation } from '../lib/ipc';
 
 /**
@@ -52,7 +53,7 @@ export function ResultWindow() {
       })
       .catch(() => {});
     void take();
-    listen('show-result', () => void take()).then((u) => {
+    getCurrentWebviewWindow().listen('show-result', () => void take()).then((u) => {
       un = u;
     });
     return () => un?.();

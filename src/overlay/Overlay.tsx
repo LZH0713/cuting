@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 import { call, type Rect, type StartPayload } from '../lib/ipc';
 import { Annotator, COLOR_PRESETS, TEXT_SIZES, WIDTH_PRESETS, type AnnoTool } from './annotate';
 import { applyDrag, clamp, cropPixelBounds, MIN_SELECTION as MIN, windowAt, type Drag } from './geometry';
@@ -667,26 +668,27 @@ export function Overlay({ monitorId }: { monitorId: number }) {
   useEffect(() => {
     let disposed = false;
     const unlistens: UnlistenFn[] = [];
+    const win = getCurrentWebviewWindow();
     call<StartPayload | null>('overlay_start_payload')
       .then((p) => {
-        if (!disposed && p) {
+        if (!disposed && p && p.monitorId === monitorId) {
           payloadRef.current = p;
           setPayload(p);
         }
       })
       .catch(() => {});
-    listen<StartPayload>('capture-start', (e) => {
-      if (disposed) return;
+    win.listen<StartPayload>('capture-start', (e) => {
+      if (disposed || e.payload.monitorId !== monitorId) return;
       reset();
       payloadRef.current = e.payload;
       setPayload(e.payload);
     }).then((un) => unlistens.push(un));
-    listen('capture-end', () => {
+    win.listen('capture-end', () => {
       if (!disposed) reset();
     }).then((un) => unlistens.push(un));
     // Recognition is taking unusually long: the system Vision pipeline is
     // degraded. Keep the spinner but say so, instead of a silently stuck app.
-    listen('ocr-slow', () => {
+    win.listen('ocr-slow', () => {
       if (!disposed && busyRef.current) setBusyLabel('系统识别服务响应缓慢，仍在等待…');
     }).then((un) => unlistens.push(un));
     // Another display's page is dragging: draw this display's share of the box.
@@ -696,6 +698,7 @@ export function Overlay({ monitorId }: { monitorId: number }) {
       if (!mine || e.payload.active === mine.label) return; // my own drag renders locally
       const global = e.payload.rect;
       if (!global) {
+        phaseRef.current = 'select';
         selRef.current = null;
         paint(null);
         return;
