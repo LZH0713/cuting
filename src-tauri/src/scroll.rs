@@ -137,6 +137,12 @@ pub mod stitch {
         if strip < 4 || width == 0 {
             return (None, f64::INFINITY);
         }
+        // A buffer shorter than its declared geometry is an inconsistent state
+        // (the pixels were taken out but the height stayed) — refuse to match
+        // rather than index into it.
+        if stitched.len() < stitched_h * width * 4 || frame.len() < frame_h * width * 4 {
+            return (None, f64::INFINITY);
+        }
         let pairs = strip / 2;
         let cols: Vec<usize> = (0..width).step_by(COL_STEP).collect();
         let gray = |px: &[u8]| (px[0] as i64 * 3 + px[1] as i64 * 4 + px[2] as i64) / 8;
@@ -402,6 +408,18 @@ pub mod stitch {
         }
 
         #[test]
+        fn buffer_shorter_than_geometry_is_rejected() {
+            // A finisher that took the pixels but left the geometry (or any
+            // other inconsistent state) must be refused, not indexed into —
+            // the empty-canvas case panicked the matcher (crash 2026-11-29).
+            let frame = canvas();
+            assert_eq!(scroll_offset(&[], H, &frame, H, W), None);
+            assert_eq!(scroll_offset(&frame, H, &[], H, W), None);
+            // A truncated-but-nonempty buffer is the same story.
+            assert_eq!(scroll_offset(&frame[..W * (H / 2) * 4], H, &frame, H, W), None);
+        }
+
+        #[test]
         fn append_continues_the_canvas() {
             let mut stitched = Stitched { width: W, height: H, rgba: canvas() };
             let d = 6;
@@ -435,6 +453,11 @@ pub struct Job {
     pub region: Rect,
     pub scale: f64,
     pub stop: AtomicBool,
+    /// Signals the capture loop's exit: a finisher (`save`/`copy`) waits for
+    /// it before taking the canvas out, so the loop can't be mid-tick reading
+    /// an emptied buffer. The sender lives on the loop thread; its drop (also
+    /// when the thread panics) closes the channel and releases the waiter.
+    pub loop_done: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     pub frames: AtomicU32,
     /// Last time the canvas grew (ms epoch, `util::now_ms`).
     pub last_growth: AtomicU64,
@@ -511,6 +534,7 @@ pub fn start(
         region: global,
         scale,
         stop: AtomicBool::new(false),
+        loop_done: Mutex::new(None),
         frames: AtomicU32::new(1),
         last_growth: AtomicU64::new(now_ms() as u64),
         image: Mutex::new(Stitched {
@@ -544,19 +568,31 @@ pub fn start(
     Ok(())
 }
 
+/// Hand the finished canvas out of a stopped job: take the pixels and leave
+/// the geometry zeroed, so a reader outside the loop (an in-flight panel poll
+/// still holding the job Arc) sees a consistent empty canvas instead of a
+/// stale height over an empty buffer — the stitcher and the preview
+/// downscaler would both index out of bounds on that.
+fn take_canvas(job: &Job) -> (usize, usize, Vec<u8>, f64) {
+    let mut image = lock(&job.image);
+    let out = (image.width, image.height, std::mem::take(&mut image.rgba), job.scale);
+    image.width = 0;
+    image.height = 0;
+    out
+}
+
 /// Finish and hand the tall image to the save dialog. The panel stays visible
 /// ("正在保存…") until the encoding is done — a tall stitch takes seconds, and
 /// an instant blank would read as a dead click.
 pub async fn save(app: &AppHandle) -> Result<(), String> {
-    let job = stop(app).ok_or("没有进行中的长截图")?;
-    // The loop is already stopped, so nothing else reads the canvas: take
+    let job = stop(app, true).ok_or("没有进行中的长截图")?;
+    // The loop has been waited out, so nothing else writes the canvas: take
     // ownership instead of cloning up to a couple hundred megabytes.
-    let (width, height, rgba, scale) = {
-        let mut image = lock(&job.image);
-        (image.width as u32, image.height as u32, std::mem::take(&mut image.rgba), job.scale)
-    };
+    let (width, height, rgba, scale) = take_canvas(&job);
     clog!("scroll save: {}x{} px", width, height);
-    let png = tauri::async_runtime::spawn_blocking(move || capture::encode_png(&rgba, width, height, scale))
+    let png = tauri::async_runtime::spawn_blocking(move || {
+        capture::encode_png(&rgba, width as u32, height as u32, scale)
+    })
         .await
         .map_err(|e| e.to_string())??;
     teardown(app);
@@ -566,11 +602,8 @@ pub async fn save(app: &AppHandle) -> Result<(), String> {
 
 /// Finish and copy the tall image to the clipboard.
 pub fn copy(app: &AppHandle) -> Result<(usize, usize), String> {
-    let job = stop(app).ok_or("没有进行中的长截图")?;
-    let (width, height, rgba, scale) = {
-        let mut image = lock(&job.image);
-        (image.width, image.height, std::mem::take(&mut image.rgba), job.scale)
-    };
+    let job = stop(app, true).ok_or("没有进行中的长截图")?;
+    let (width, height, rgba, scale) = take_canvas(&job);
     clog!("scroll copy: {}x{} px", width, height);
     let _ = app.run_on_main_thread(move || {
         let Some(image) = capture::rgba_to_image(&rgba, width as u32, height as u32) else {
@@ -587,7 +620,14 @@ pub fn copy(app: &AppHandle) -> Result<(usize, usize), String> {
 
 /// Stop without producing anything.
 pub fn cancel(app: &AppHandle) {
-    if let Some(job) = stop(app) {
+    cancel_inner(app, true);
+}
+
+/// The capture thread's own exits (missed captures, idle timeout) land here:
+/// it must not wait on itself, and nothing reads the canvas after its `break`,
+/// so no wait is needed.
+fn cancel_inner(app: &AppHandle, wait: bool) {
+    if let Some(job) = stop(app, wait) {
         clog!("scroll capture cancelled ({} frame(s))", job.frames.load(Ordering::Relaxed));
         teardown(app);
     }
@@ -597,9 +637,26 @@ pub fn cancel(app: &AppHandle) {
 /// The floating windows stay up: `teardown` removes them once the finisher has
 /// something to show (dialog, clipboard). Safe to call from any thread; returns
 /// `None` when nothing is running (or another caller already took it).
-fn stop(app: &AppHandle) -> Option<Arc<Job>> {
+///
+/// With `wait`, block until the capture thread has left its loop, so it can no
+/// longer read the canvas after this returns. Must be `false` on the capture
+/// thread itself (that would wait for its own exit); its own exits (misses,
+/// idle) `break` right after and never touch the canvas again.
+fn stop(app: &AppHandle, wait: bool) -> Option<Arc<Job>> {
     let job = take_job(app)?;
     job.stop.store(true, Ordering::Relaxed);
+    if wait {
+        // Flipping the flag only stops the *next* tick: one may already be in
+        // flight, and its settle check reads the canvas. Taking the pixels
+        // while that runs empties the buffer under a stale height and panics
+        // the stitcher (crash 2026-11-26 and 2026-11-29). The exit signal is
+        // sent after the loop's last canvas access, so waiting for it closes
+        // the race; a panicked loop drops the sender instead.
+        let done = lock(&job.loop_done).take();
+        if let Some(done) = done {
+            let _ = done.recv();
+        }
+    }
     Some(job)
 }
 
@@ -624,6 +681,10 @@ fn teardown(app: &AppHandle) {
 /// that thread owns the cached `RegionCapturer` (its Objective-C objects are
 /// not `Send`).
 fn spawn_loop(app: AppHandle, job: Arc<Job>) {
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    // Published before the thread starts, so `stop` can wait on it without a
+    // race.
+    *lock(&job.loop_done) = Some(done_rx);
     std::thread::spawn(move || {
         let mut misses = 0u32;
         let mut ticks = 0u32;
@@ -784,17 +845,21 @@ fn spawn_loop(app: AppHandle, job: Arc<Job>) {
                     capturer = None;
                     if misses >= MAX_MISSES {
                         clog!("scroll capture gave up after {misses} failed ticks");
-                        cancel(&app);
+                        cancel_inner(&app, false);
                         break;
                     }
                 }
             }
             if (now_ms() as u64) - job.last_growth.load(Ordering::Relaxed) > IDLE_TIMEOUT_MS {
                 clog!("scroll capture idle for 10 minutes, cancelling");
-                cancel(&app);
+                cancel_inner(&app, false);
                 break;
             }
         }
+        // Every canvas access is behind us: release a finisher parked in
+        // `stop`. If the thread panics instead, the dropped sender closes the
+        // channel and the waiter's `recv` returns on its own.
+        let _ = done_tx.send(());
     });
 }
 
