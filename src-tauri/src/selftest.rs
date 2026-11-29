@@ -796,7 +796,9 @@ fn drive_scroll(app: &AppHandle) -> Value {
     //    plays them back, so the stitch + finish pipeline is still exercised
     //    end-to-end, deterministically and without any permission.
     let own_pid = std::process::id() as i32;
-    let real = capture::capture_all(&monitors, own_pid);
+    // exclude_own = false: the driver window parked below IS an own window,
+    // and its content is the pixels under test.
+    let real = capture::capture_all(&monitors, own_pid, false);
     let mut test_frames: Option<Arc<Vec<(usize, usize, Vec<u8>)>>> = None;
     let frames = match real {
         Ok(frames) if !frames.is_empty() => {
@@ -804,7 +806,7 @@ fn drive_scroll(app: &AppHandle) -> Value {
             //    the frozen first frame already shows the page's top.
             let _driver = on_main(app, move |app| crate::scroll::ensure_driver_window(app, &global));
             pause(1500); // page load + first paint
-            match capture::capture_all(&monitors, own_pid) {
+            match capture::capture_all(&monitors, own_pid, false) {
                 Ok(frames2) if !frames2.is_empty() => frames2,
                 _ => frames,
             }

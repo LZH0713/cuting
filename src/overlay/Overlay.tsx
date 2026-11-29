@@ -258,7 +258,13 @@ export function Overlay({ monitorId }: { monitorId: number }) {
     payloadRef.current = null;
     selRef.current = null;
     dragRef.current = null;
+    // The page is reused across sessions, so the canvases keep their bitmap
+    // until told otherwise — wipe the previous session's strokes with it.
+    annoRef.current?.clear();
     annoRef.current = null;
+    for (const c of [committedRef.current, liveRef.current]) {
+      c?.getContext('2d')?.clearRect(0, 0, c.width, c.height);
+    }
     annoToolRef.current = null;
     drawingRef.current = false;
     textEditRef.current = null;

@@ -269,7 +269,8 @@ fn start_on_main(app: &AppHandle, mode: Mode) {
     let own_pid = std::process::id() as i32;
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
-        let captured = tauri::async_runtime::spawn_blocking(move || capture::capture_all(&monitors, own_pid)).await;
+        let captured =
+            tauri::async_runtime::spawn_blocking(move || capture::capture_all(&monitors, own_pid, true)).await;
         let result = captured.unwrap_or_else(|e| Err(format!("抓屏任务异常：{e}")));
         let handle2 = handle.clone();
         let _ = handle.run_on_main_thread(move || finish_start(&handle2, mode, result, previous_app_pid));

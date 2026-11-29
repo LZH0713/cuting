@@ -286,10 +286,40 @@ fn shareable_content() -> Result<Retained<SCShareableContent>, String> {
     Ok(unsafe { Retained::from_raw(ptr as *mut SCShareableContent) }.expect("non-null content"))
 }
 
-fn capture_display(display: &SCDisplay, monitor: &MonitorInfo) -> Result<CFRetained<CGImage>, String> {
+/// This process's on-screen windows, for the capture exclusion filter.
+///
+/// Whatever of ours is visible when a shot is taken (a stale overlay, the
+/// scroll ring, the result window) must never land in the pixels — the frozen
+/// frames outlive the session they were taken in.
+fn own_windows(content: &SCShareableContent, own_pid: i32) -> Retained<NSArray<SCWindow>> {
+    // SAFETY: plain getters on `content`.
+    let windows = unsafe { content.windows() };
+    let mut picked: Vec<Retained<SCWindow>> = Vec::new();
+    for i in 0..windows.count() {
+        // SAFETY: plain getters on a window from `content`.
+        let window = unsafe {
+            let window = windows.objectAtIndex(i);
+            match window.owningApplication() {
+                Some(app) if app.processID() == own_pid => Some(window),
+                _ => None,
+            }
+        };
+        if let Some(window) = window {
+            picked.push(window);
+        }
+    }
+    let refs: Vec<&SCWindow> = picked.iter().map(|w| &**w).collect();
+    NSArray::from_slice(&refs)
+}
+
+fn capture_display(
+    display: &SCDisplay,
+    monitor: &MonitorInfo,
+    excluded: &NSArray<SCWindow>,
+) -> Result<CFRetained<CGImage>, String> {
     // SAFETY: `alloc` is paired with `init`; both objects outlive the call.
     let filter = unsafe {
-        SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), display, &NSArray::new())
+        SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), display, excluded)
     };
     // SAFETY: `new` is a plain Objective-C class method on a non-main-thread-only class.
     let config = unsafe { SCStreamConfiguration::new() };
@@ -488,7 +518,7 @@ impl RegionCapturer {
 pub fn capture_full_region_rgba(monitor: &MonitorInfo, region: &IRect) -> Result<(usize, usize, Vec<u8>), String> {
     objc2::rc::autoreleasepool(|_| {
         let (display, _filter) = RegionCapturer::build(monitor, &[])?;
-        let image = capture_display(&display, monitor)?;
+        let image = capture_display(&display, monitor, &NSArray::new())?;
         let (width, height, rgba) = image_to_rgba(&image)?;
         if (region.x + region.w) as usize > width || (region.y + region.h) as usize > height {
             return Err(format!(
@@ -554,15 +584,21 @@ fn image_to_rgba(image: &CGImage) -> Result<(usize, usize, Vec<u8>), String> {
 
 /// Capture every given display. Must run off the main thread: it blocks while
 /// ScreenCaptureKit calls back.
-pub fn capture_all(monitors: &[MonitorInfo], own_pid: i32) -> Result<Vec<Frame>, String> {
+/// Capture every display once, as the hotkey path does.
+///
+/// `exclude_own` keeps our own on-screen windows (a stale overlay, the scroll
+/// outline, the result window — anything that lingers) out of the pixels, the
+/// same protection the scroll loop always had. The self test passes `false`:
+/// its driver window is an own window and its content is the pixels under test.
+pub fn capture_all(monitors: &[MonitorInfo], own_pid: i32, exclude_own: bool) -> Result<Vec<Frame>, String> {
     let t0 = crate::util::now_ms();
     // Blocking-pool threads have no autorelease pool of their own; without one,
     // every autoreleased object ScreenCaptureKit hands us would leak until the
     // thread dies.
-    objc2::rc::autoreleasepool(|_| capture_all_inner(monitors, own_pid, t0))
+    objc2::rc::autoreleasepool(|_| capture_all_inner(monitors, own_pid, exclude_own, t0))
 }
 
-fn capture_all_inner(monitors: &[MonitorInfo], own_pid: i32, t0: u128) -> Result<Vec<Frame>, String> {
+fn capture_all_inner(monitors: &[MonitorInfo], own_pid: i32, exclude_own: bool, t0: u128) -> Result<Vec<Frame>, String> {
     let content = shareable_content()?;
     // SAFETY: plain getters on the content returned by ScreenCaptureKit.
     let displays = unsafe { content.displays() };
@@ -571,6 +607,8 @@ fn capture_all_inner(monitors: &[MonitorInfo], own_pid: i32, t0: u128) -> Result
         // granted seconds ago and the change needs a relaunch.
         return Err("没有可截取的屏幕：如果刚授权过，请退出并重新打开 Cuting 后重试".to_string());
     }
+    // One shared exclusion list: our windows, wherever they are, on any display.
+    let excluded = if exclude_own { own_windows(&content, own_pid) } else { NSArray::new() };
     // Keep each shot next to its monitor: a display can be skipped, and
     // zipping two lists would then pair the wrong ones.
     let mut shots = Vec::with_capacity(monitors.len());
@@ -584,7 +622,7 @@ fn capture_all_inner(monitors: &[MonitorInfo], own_pid: i32, t0: u128) -> Result
             continue;
         };
         let t = crate::util::now_ms();
-        let image = capture_display(&display, monitor)?;
+        let image = capture_display(&display, monitor, &excluded)?;
         let (width, height, rgba) = image_to_rgba(&image)?;
         if (width, height) != (monitor.pixel_width as usize, monitor.pixel_height as usize) {
             clog!(
