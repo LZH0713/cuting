@@ -70,12 +70,17 @@ jobs:
 
       - name: Collect artifacts
         run: |
+          # actions/checkout 的浅克隆不一定带上 annotated tag 对象，%(contents)
+          # 会退化为 commit message（v0.2.1 实测踩中）。读说明前先重取 tag。
+          git fetch --force origin "refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}"
           VERSION="${GITHUB_REF_NAME#v}"
           mkdir -p release
           cp -R src-tauri/target/release/bundle/macos/Cuting.app release/
           ditto -c -k --sequesterRsrc --keepParent release/Cuting.app release/Cuting-macOS-arm64.zip
           # 更新说明取自 annotated tag 的 message（`git tag -a vX.Y.Z -m "更新说明"`）；
           # 轻量 tag（没有 message）退化为指向 commit 的 message。
+          # 注意：`git tag -m` 默认清理会剥离行首 # 的行（如 Markdown 标题），
+          # 标题要保留需加 --cleanup=whitespace。
           git tag -l --format='%(contents)' "$GITHUB_REF_NAME" | sed '/^[[:space:]]*$/d' > release/notes.txt
           # On macOS the updater artifacts land next to the .app bundle.
           if ls src-tauri/target/release/bundle/macos/*.app.tar.gz >/dev/null 2>&1; then
