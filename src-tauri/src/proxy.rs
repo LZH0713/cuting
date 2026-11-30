@@ -66,13 +66,21 @@ fn build_proxy(url: &str) -> Result<reqwest::Proxy, reqwest::Error> {
 const COMMON_PORTS: [u16; 14] = [7890, 7897, 7891, 1080, 1086, 1087, 6152, 6153, 2080, 8080, 8118, 10808, 10809, 20170];
 
 /// Local ports with something listening on them — probably a proxy.
+/// Probed in parallel so dropped packets can never add up to seconds of delay.
 pub fn detect_local_proxies() -> Vec<u16> {
-    let addr = |port: u16| std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    COMMON_PORTS
-        .iter()
-        .copied()
-        .filter(|port| TcpStream::connect_timeout(&addr(*port), Duration::from_millis(200)).is_ok())
-        .collect()
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = COMMON_PORTS
+            .iter()
+            .copied()
+            .map(|port| {
+                scope.spawn(move || {
+                    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+                    TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok().then_some(port)
+                })
+            })
+            .collect();
+        handles.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
+    })
 }
 
 static CLIENT: Mutex<Option<(String, reqwest::Client)>> = Mutex::new(None);

@@ -36,14 +36,38 @@ body {
   touch-action: none;
 }
 
+.dim {
+  position: absolute;
+  left: 0;
+  top: 0;
+  background: rgba(0, 0, 0, 0.4);
+  pointer-events: none;
+}
+
 .sel {
   position: absolute;
   left: 0;
   top: 0;
   border: 1.5px solid var(--accent);
-  box-shadow: 0 0 0 100000px rgba(0, 0, 0, 0.4);
   cursor: move;
 }
+
+/* While drawing a new box or dragging/resizing an existing one, keep the box
+   and its 8 handles out of hit-testing so the cursor never flickers between
+   crosshair / move / resize handles under the pointer. */
+.overlay.selecting .sel,
+.overlay.selecting .handle,
+.overlay.dragging .sel,
+.overlay.dragging .handle {
+  pointer-events: none;
+}
+
+.overlay[data-drag='new'] { cursor: crosshair !important; }
+.overlay[data-drag='move'] { cursor: move !important; }
+.overlay[data-drag='nw'], .overlay[data-drag='se'] { cursor: nwse-resize !important; }
+.overlay[data-drag='ne'], .overlay[data-drag='sw'] { cursor: nesw-resize !important; }
+.overlay[data-drag='n'], .overlay[data-drag='s'] { cursor: ns-resize !important; }
+.overlay[data-drag='e'], .overlay[data-drag='w'] { cursor: ew-resize !important; }
 
 .handle {
   position: absolute;
@@ -70,6 +94,7 @@ body {
   border: 1.5px solid rgba(255, 255, 255, 0.95);
   box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.35);
   pointer-events: none;
+  will-change: transform;
 }
 
 .size {
@@ -85,6 +110,7 @@ body {
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
   pointer-events: none;
+  will-change: transform;
 }
 
 .toolbar {
@@ -217,6 +243,7 @@ body {
   outline: 1px solid rgba(0, 0, 0, 0.55);
   border-radius: 50%;
   pointer-events: none;
+  will-change: transform;
 }
 
 .anno-text-input {

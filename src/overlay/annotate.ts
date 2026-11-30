@@ -52,6 +52,8 @@ export class Annotator {
   private redoStack: AnnoOp[] = [];
   /** The op being drawn right now (rendered onto the live canvas). */
   private current: AnnoOp | null = null;
+  /** Last midpoint drawn incrementally onto `live` for opaque `pen` strokes. */
+  private liveTail: [number, number] | null = null;
   private scale = 1;
   /** Mosaic base pixels (the crop), anchored at the selection's top-left. */
   private base: { image: HTMLImageElement; cssW: number; cssH: number } | null = null;
@@ -96,6 +98,7 @@ export class Annotator {
   /** Start the op `tool` draws at selection-local `(x, y)`. */
   begin(tool: AnnoTool, color: string, width: number, x: number, y: number) {
     if (tool === 'text') return;
+    this.liveTail = null;
     this.current =
       tool === 'pen' || tool === 'highlighter'
         ? { kind: tool, color, width, points: [[x, y]] }
@@ -113,6 +116,13 @@ export class Annotator {
       const last = op.points[op.points.length - 1];
       if (Math.abs(x - last[0]) + Math.abs(y - last[1]) < POINT_STEP) return;
       op.points.push([x, y]);
+      if (op.kind === 'pen' && op.points.length >= 3) {
+        // Opaque pen strokes can append one quadratic segment in O(1) instead
+        // of clearing and replaying the full polyline on every pointer move.
+        // Highlighters keep full redraw so semi-transparent joints never double-blend.
+        this.appendLivePenSegment(op);
+        return;
+      }
     } else if (op.kind !== 'text') {
       op.x2 = x;
       op.y2 = y;
@@ -125,6 +135,7 @@ export class Annotator {
     const op = this.current;
     if (!op) return;
     this.current = null;
+    this.liveTail = null;
     this.live.getContext('2d')!.clearRect(0, 0, this.live.width, this.live.height);
     // A click on a shape (no drag) draws nothing; a lone pen tap leaves a dot.
     const tiny =
@@ -164,8 +175,13 @@ export class Annotator {
     this.ops = [];
     this.redoStack = [];
     this.current = null;
+    this.liveTail = null;
     this.base = null;
-    this.mosaicSource = null;
+    if (this.mosaicSource) {
+      this.mosaicSource.width = 0;
+      this.mosaicSource.height = 0;
+      this.mosaicSource = null;
+    }
     this.renderCommitted();
     this.live.getContext('2d')!.clearRect(0, 0, this.live.width, this.live.height);
   }
@@ -206,9 +222,18 @@ export class Annotator {
    */
   exportBase64(targetW: number, targetH: number): string | null {
     if (this.ops.length === 0) return null;
+    const w = Math.max(1, targetW);
+    const h = Math.max(1, targetH);
+    // When `committed` already matches the crop's exact physical size, export
+    // it straight away instead of allocating another full-res canvas and
+    // replaying every stroke + mosaic base.
+    if (this.committed.width === w && this.committed.height === h) {
+      const url = this.committed.toDataURL('image/png');
+      return url.slice(url.indexOf(',') + 1);
+    }
     const canvas = document.createElement('canvas');
-    canvas.width = Math.max(1, targetW);
-    canvas.height = Math.max(1, targetH);
+    canvas.width = w;
+    canvas.height = h;
     const ctx = canvas.getContext('2d');
     if (!ctx) return null;
     ctx.setTransform(this.scale, 0, 0, this.scale, 0, 0);
@@ -218,6 +243,34 @@ export class Annotator {
   }
 
   // ------------------------------------------------------------- rendering
+
+  private appendLivePenSegment(op: Extract<AnnoOp, { kind: 'pen' }>) {
+    const ctx = this.live.getContext('2d')!;
+    const n = op.points.length;
+    const p1 = op.points[n - 2];
+    const p2 = op.points[n - 1];
+    const mid: [number, number] = [(p1[0] + p2[0]) / 2, (p1[1] + p2[1]) / 2];
+    let from = this.liveTail;
+    if (!from) {
+      // Transition from the 2-point straight preview to smooth quadratic mode.
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.clearRect(0, 0, this.live.width, this.live.height);
+      from = op.points[0];
+    }
+    ctx.setTransform(this.scale, 0, 0, this.scale, 0, 0);
+    ctx.save();
+    ctx.globalAlpha = 1;
+    ctx.strokeStyle = op.color;
+    ctx.lineWidth = op.width;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    ctx.moveTo(from[0], from[1]);
+    ctx.quadraticCurveTo(p1[0], p1[1], mid[0], mid[1]);
+    ctx.stroke();
+    ctx.restore();
+    this.liveTail = mid;
+  }
 
   private renderCommitted() {
     const ctx = this.committed.getContext('2d')!;

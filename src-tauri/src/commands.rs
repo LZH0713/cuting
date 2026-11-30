@@ -41,12 +41,12 @@ fn selected_frame(
     let monitor_id = overlay::monitor_id_from_label(label).ok_or("不是截图覆盖层窗口")?;
     let display = overlay::frame(app, monitor_id).ok_or("截图会话已结束，请重新截图")?;
     let global = overlay::desktop_rect(app, label, rect).ok_or("截图会话已结束，请重新截图")?;
-    let desktop = overlay::desktop_frame(app).ok_or("截图会话已结束，请重新截图")?;
     let screen = display.monitor.rect;
     if display.monitor.rect.contains_rect(&global) {
         let px = display.to_pixels(rect).ok_or("选区太小，请重新框选")?;
         Ok((monitor_id, display, px, screen))
     } else {
+        let desktop = overlay::desktop_frame(app).ok_or("截图会话已结束，请重新截图")?;
         let screen = desktop.monitor.rect;
         let px = desktop.to_pixels(&global).ok_or("选区太小，请重新框选")?;
         Ok((monitor_id, desktop, px, screen))
@@ -272,7 +272,10 @@ pub async fn ocr_region(
     // keeps later requests off that path. The wait is staged: at 20 s the user
     // learns recognition is slow, at 40 s the accurate pass is declared hung
     // and the fast level — which never touches the ANE — takes over.
-    let prep = tauri::async_runtime::spawn_blocking(move || -> Result<Prepared, String> {
+    // Run preview preparation (annotation composite + downscale + PNG encode)
+    // in parallel with Vision OCR so preview encoding time is hidden behind
+    // recognition latency.
+    let prep_task = tauri::async_runtime::spawn_blocking(move || -> Result<Prepared, String> {
         // Recognition reads the clean pixels (annotations would confuse it),
         // but the preview shows what the user drew. Both live here in the
         // blocking pool: decoding and compositing a large layer means tens of
@@ -291,9 +294,7 @@ pub async fn ocr_region(
                 base64::engine::general_purpose::STANDARD.encode(png)
             ),
         })
-    })
-    .await
-    .map_err(|e| e.to_string())??;
+    });
 
     const HUNG_MSG: &str = "文字识别超时：系统的识别服务暂时没有响应，快速识别也失败了（macOS 升级后的偶发问题）。请按 Esc 关闭后稍等一分钟再试；反复出现时重启电脑可恢复。";
     const SLOW_AFTER: std::time::Duration = std::time::Duration::from_secs(20);
@@ -341,6 +342,7 @@ pub async fn ocr_region(
     };
 
     let (lines, elapsed, degraded) = outcome?;
+    let prep = prep_task.await.map_err(|e| e.to_string())??;
     let text = ocr::lines_to_text(&lines);
     let mut payload = json!({
         "mode": mode,
@@ -632,15 +634,6 @@ pub fn scroll_capture_cancel(app: AppHandle, reason: Option<String>) {
 #[tauri::command]
 pub fn log_message(message: String) {
     clog!("[ui] {message}");
-}
-
-/// Overlay pages beat every ~1.5 s (in-memory, no IO). The overlay session
-/// watches for fresh beats after presenting; a page that never beats is dead
-/// (its webview wedged at startup) and gets recreated.
-#[tauri::command]
-pub fn page_heartbeat(app: AppHandle, label: String) {
-    let now = crate::util::now_ms() as u64;
-    lock(&app.state::<AppState>().page_heartbeats).insert(label, now);
 }
 
 #[cfg(test)]

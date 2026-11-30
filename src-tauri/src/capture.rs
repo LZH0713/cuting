@@ -4,8 +4,9 @@
 //! deprecated the old API and macOS Sequoia keeps nagging the user to re-approve
 //! apps that still use it.
 
-use std::sync::mpsc;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, OnceLock};
 use std::time::Duration;
 
 use block2::RcBlock;
@@ -289,11 +290,12 @@ fn shareable_content() -> Result<Retained<SCShareableContent>, String> {
         let _ = tx.send(result);
     });
     // SAFETY: the block is alive for the whole call; the handler only touches
-    // its arguments.
+    // its arguments. Desktop/off-screen windows cannot appear in our own
+    // exclusion list and enumerating them adds ~200 ms of WindowServer work.
     unsafe {
         SCShareableContent::getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler(
-            false,
-            false,
+            true,
+            true,
             &block,
         )
     }
@@ -497,23 +499,11 @@ impl RegionCapturer {
     pub fn capture(&self) -> Result<(usize, usize, Vec<u8>), String> {
         objc2::rc::autoreleasepool(|_| {
             let image = shot(&self.filter, &self.config)?;
-            let (width, height, rgba) = image_to_rgba(&image)?;
             let region = &self.region;
             if self.full {
-                if (region.x + region.w) as usize > width || (region.y + region.h) as usize > height {
-                    return Err(format!(
-                        "区域 {}x{}+{}+{} 超出显示器 {}x{}",
-                        region.w, region.h, region.x, region.y, width, height
-                    ));
-                }
-                let mut out = vec![0u8; (region.w * region.h * 4) as usize];
-                for row in 0..region.h as usize {
-                    let src = (region.y as usize + row) * width * 4 + region.x as usize * 4;
-                    let dst = row * region.w as usize * 4;
-                    out[dst..dst + region.w as usize * 4].copy_from_slice(&rgba[src..src + region.w as usize * 4]);
-                }
-                Ok((region.w as usize, region.h as usize, out))
+                image_to_rgba_region(&image, region)
             } else {
+                let (width, height, rgba) = image_to_rgba(&image)?;
                 if (width, height) != (region.w as usize, region.h as usize) {
                     // ScreenCaptureKit may adjust the rect; resample is worse
                     // than a skipped tick, so surface it and let the caller
@@ -535,29 +525,42 @@ pub fn capture_full_region_rgba(monitor: &MonitorInfo, region: &IRect) -> Result
     objc2::rc::autoreleasepool(|_| {
         let (display, _filter) = RegionCapturer::build(monitor, &[])?;
         let image = capture_display(&display, monitor, &NSArray::new())?;
-        let (width, height, rgba) = image_to_rgba(&image)?;
-        if (region.x + region.w) as usize > width || (region.y + region.h) as usize > height {
-            return Err(format!(
-                "区域 {}x{}+{}+{} 超出显示器 {}x{}",
-                region.w, region.h, region.x, region.y, width, height
-            ));
-        }
-        let mut out = vec![0u8; (region.w * region.h * 4) as usize];
-        for row in 0..region.h as usize {
-            let src = (region.y as usize + row) * width * 4 + region.x as usize * 4;
-            let dst = row * region.w as usize * 4;
-            out[dst..dst + region.w as usize * 4].copy_from_slice(&rgba[src..src + region.w as usize * 4]);
-        }
-        Ok((region.w as usize, region.h as usize, out))
+        image_to_rgba_region(&image, region)
     })
 }
 
 /// Copy a 32-bit CGImage into a plain RGBA8 buffer.
-fn image_to_rgba(image: &CGImage) -> Result<(usize, usize, Vec<u8>), String> {
+///
+/// Channel positions are specialized via const generics so LLVM emits NEON
+/// vector instructions instead of scalar runtime-indexed loads.
+fn swizzle_rows<const R: usize, const G: usize, const B: usize>(
+    src: &[u8],
+    dst: &mut [u8],
+    w: usize,
+    h: usize,
+    bpr: usize,
+) {
+    let row_bytes = w * 4;
+    for y in 0..h {
+        let row = &src[y * bpr..y * bpr + row_bytes];
+        let out_row = &mut dst[y * row_bytes..(y + 1) * row_bytes];
+        for (s, d) in row.chunks_exact(4).zip(out_row.chunks_exact_mut(4)) {
+            d[0] = s[R];
+            d[1] = s[G];
+            d[2] = s[B];
+            d[3] = 255;
+        }
+    }
+}
+
+fn image_to_rgba_rect(image: &CGImage, x: usize, y: usize, rw: usize, rh: usize) -> Result<Vec<u8>, String> {
     let (w, h) = (CGImage::width(Some(image)), CGImage::height(Some(image)));
     let bpp = CGImage::bits_per_pixel(Some(image));
     if w == 0 || h == 0 || bpp != 32 {
         return Err(format!("不支持的截图格式：{bpp} 位，{w}x{h}"));
+    }
+    if rw == 0 || rh == 0 || x + rw > w || y + rh > h {
+        return Err(format!("区域 {rw}x{rh}+{x}+{y} 超出显示器 {w}x{h}"));
     }
     let bpr = CGImage::bytes_per_row(Some(image));
     let provider = CGImage::data_provider(Some(image)).ok_or("截图没有像素数据")?;
@@ -568,6 +571,8 @@ fn image_to_rgba(image: &CGImage) -> Result<(usize, usize, Vec<u8>), String> {
     }
     // SAFETY: `byte_ptr` is valid for `len` bytes; checked above to cover every row.
     let src = unsafe { std::slice::from_raw_parts(data.byte_ptr(), len) };
+    let start = y * bpr + x * 4;
+    let region_src = &src[start..];
 
     let first = |info: CGImageAlphaInfo| {
         matches!(info.0, v if v == CGImageAlphaInfo::PremultipliedFirst.0 || v == CGImageAlphaInfo::First.0 || v == CGImageAlphaInfo::NoneSkipFirst.0)
@@ -576,81 +581,288 @@ fn image_to_rgba(image: &CGImage) -> Result<(usize, usize, Vec<u8>), String> {
         CGImage::byte_order_info(Some(image)).0,
         v if v == CGImageByteOrderInfo::Order32Little.0 || v == CGImageByteOrderInfo::OrderDefault.0
     );
-    // Index of R, G and B inside each 4-byte pixel.
-    let (ri, gi, bi) = match (little, first(CGImage::alpha_info(Some(image)))) {
-        (true, true) => (2, 1, 0),
-        (true, false) => (0, 1, 2),
-        (false, true) => (1, 2, 3),
-        (false, false) => (3, 2, 1),
-    };
 
-    let mut out = vec![0u8; w * h * 4];
-    for y in 0..h {
-        let row = &src[y * bpr..y * bpr + w * 4];
-        let dst = &mut out[y * w * 4..(y + 1) * w * 4];
-        for (s, d) in row.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
-            d[0] = s[ri];
-            d[1] = s[gi];
-            d[2] = s[bi];
-            d[3] = 255;
-        }
+    let mut out = vec![0u8; rw * rh * 4];
+    match (little, first(CGImage::alpha_info(Some(image)))) {
+        (true, true) => swizzle_rows::<2, 1, 0>(region_src, &mut out, rw, rh, bpr),
+        (true, false) => swizzle_rows::<0, 1, 2>(region_src, &mut out, rw, rh, bpr),
+        (false, true) => swizzle_rows::<1, 2, 3>(region_src, &mut out, rw, rh, bpr),
+        (false, false) => swizzle_rows::<3, 2, 1>(region_src, &mut out, rw, rh, bpr),
     }
+    Ok(out)
+}
+
+fn image_to_rgba(image: &CGImage) -> Result<(usize, usize, Vec<u8>), String> {
+    let (w, h) = (CGImage::width(Some(image)), CGImage::height(Some(image)));
+    let out = image_to_rgba_rect(image, 0, 0, w, h)?;
     Ok((w, h, out))
 }
 
-/// Capture every given display. Must run off the main thread: it blocks while
-/// ScreenCaptureKit calls back.
-/// Capture every display once, as the hotkey path does.
-///
-/// `exclude_own` keeps our own on-screen windows (a stale overlay, the scroll
-/// outline, the result window — anything that lingers) out of the pixels, the
-/// same protection the scroll loop always had. The self test passes `false`:
-/// its driver window is an own window and its content is the pixels under test.
-pub fn capture_all(monitors: &[MonitorInfo], own_pid: i32, exclude_own: bool) -> Result<Vec<Frame>, String> {
-    let t0 = crate::util::now_ms();
-    // Blocking-pool threads have no autorelease pool of their own; without one,
-    // every autoreleased object ScreenCaptureKit hands us would leak until the
-    // thread dies.
-    objc2::rc::autoreleasepool(|_| capture_all_inner(monitors, own_pid, exclude_own, t0))
+/// Convert only `region` directly from a full-display `CGImage` into RGBA8,
+/// avoiding allocating and swizzling the pixels outside the region.
+fn image_to_rgba_region(image: &CGImage, region: &IRect) -> Result<(usize, usize, Vec<u8>), String> {
+    if region.x < 0 || region.y < 0 || region.w <= 0 || region.h <= 0 {
+        return Err(format!("无效的区域 {:?}", region));
+    }
+    let (rw, rh) = (region.w as usize, region.h as usize);
+    let out = image_to_rgba_rect(image, region.x as usize, region.y as usize, rw, rh)?;
+    Ok((rw, rh, out))
 }
 
-fn capture_all_inner(monitors: &[MonitorInfo], own_pid: i32, exclude_own: bool, t0: u128) -> Result<Vec<Frame>, String> {
-    let content = shareable_content()?;
-    // SAFETY: plain getters on the content returned by ScreenCaptureKit.
-    let displays = unsafe { content.displays() };
-    if displays.count() == 0 {
-        // Typical cause: permission granted to an older build of the app, or
-        // granted seconds ago and the change needs a relaunch.
-        return Err("没有可截取的屏幕：如果刚授权过，请退出并重新打开 Cuting 后重试".to_string());
+/// Bumped on display reconfiguration so the capture worker refreshes its cached
+/// `SCContentFilter` handles on the next shot.
+static DISPLAY_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Drop cached ScreenCaptureKit display filters on the next capture.
+pub fn invalidate_capture_cache() {
+    DISPLAY_EPOCH.fetch_add(1, Ordering::Relaxed);
+}
+
+struct FilterCache {
+    epoch: u64,
+    /// Display ID -> empty-exclusion `SCContentFilter` for that display.
+    filters: HashMap<u32, Retained<SCContentFilter>>,
+}
+
+struct PendingShot {
+    monitor: MonitorInfo,
+    started_ms: u128,
+    rx: mpsc::Receiver<Result<usize, String>>,
+    // Keep Objective-C objects alive until the completion handler finishes.
+    _filter: Retained<SCContentFilter>,
+    _config: Retained<SCStreamConfiguration>,
+    _block: RcBlock<dyn Fn(*mut CGImage, *mut NSError)>,
+}
+
+fn start_shot(monitor: &MonitorInfo, filter: Retained<SCContentFilter>) -> PendingShot {
+    // SAFETY: `new` is a plain Objective-C class method on a non-main-thread-only class.
+    let config = unsafe { SCStreamConfiguration::new() };
+    // SAFETY: plain setters on a freshly created object.
+    unsafe {
+        config.setWidth(monitor.pixel_width.max(1) as usize);
+        config.setHeight(monitor.pixel_height.max(1) as usize);
+        configure_capture(&config);
     }
-    // One shared exclusion list: our windows, wherever they are, on any display.
-    let excluded = if exclude_own { own_windows(&content, own_pid) } else { NSArray::new() };
-    // Keep each shot next to its monitor: a display can be skipped, and
-    // zipping two lists would then pair the wrong ones.
-    let mut shots = Vec::with_capacity(monitors.len());
-    for monitor in monitors {
-        // SAFETY: objectAtIndex/displayID are plain getters on `displays`.
-        let display = unsafe {
-            (0..displays.count()).map(|i| displays.objectAtIndex(i)).find(|d| d.displayID() == monitor.id)
+    let (tx, rx) = mpsc::channel();
+    let block = RcBlock::new(move |image: *mut CGImage, error: *mut NSError| {
+        let result = if image.is_null() {
+            // SAFETY: the only pointer read is `error`, valid during the callback.
+            Err(unsafe { error_text(error) })
+        } else {
+            let non_null = std::ptr::NonNull::new(image).expect("non-null image");
+            // SAFETY: retain before this thread's autorelease pool drains; the
+            // callback hands us an autoreleased reference, not a +1.
+            let retained = unsafe { CFRetained::retain(non_null) };
+            Ok(CFRetained::into_raw(retained).as_ptr() as usize)
         };
-        let Some(display) = display else {
-            clog!("display {} is not shareable, skipping", monitor.id);
-            continue;
-        };
-        let t = crate::util::now_ms();
-        let image = capture_display(&display, monitor, &excluded)?;
-        let (width, height, rgba) = image_to_rgba(&image)?;
-        if (width, height) != (monitor.pixel_width as usize, monitor.pixel_height as usize) {
-            clog!(
-                "display {} captured at {width}x{height}, display mode says {}x{}",
-                monitor.id, monitor.pixel_width, monitor.pixel_height
-            );
+        let _ = tx.send(result);
+    });
+    let started_ms = crate::util::now_ms();
+    // SAFETY: `filter`, `config`, and `block` stay alive inside `PendingShot`
+    // until `finish_shots` receives the callback result.
+    unsafe {
+        SCScreenshotManager::captureImageWithFilter_configuration_completionHandler(&filter, &config, Some(&block))
+    }
+    PendingShot {
+        monitor: monitor.clone(),
+        started_ms,
+        rx,
+        _filter: filter,
+        _config: config,
+        _block: block,
+    }
+}
+
+fn finish_shots(pending: Vec<PendingShot>) -> Result<Vec<(MonitorInfo, SendImage, u128)>, String> {
+    let mut out = Vec::with_capacity(pending.len());
+    for shot in pending {
+        let ptr = wait_ptr("截取屏幕", shot.rx)?;
+        let non_null = std::ptr::NonNull::new(ptr as *mut CGImage).expect("non-null image");
+        // SAFETY: the pointer is the +1 reference retained in the handler.
+        let image = unsafe { CFRetained::from_raw(non_null) };
+        out.push((shot.monitor, SendImage::new(image), shot.started_ms));
+    }
+    Ok(out)
+}
+
+struct CaptureReq {
+    monitors: Vec<MonitorInfo>,
+    own_pid: i32,
+    exclude_own: bool,
+    reply: mpsc::Sender<Result<Vec<Frame>, String>>,
+}
+
+static CAPTURE_WORKER: OnceLock<mpsc::Sender<CaptureReq>> = OnceLock::new();
+
+/// Capture every display once, as the hotkey path does.
+///
+/// Runs on a dedicated worker thread so empty-exclusion `SCContentFilter`
+/// handles (which are not `Send`) can be reused across shots whenever none of
+/// our own windows are on screen — eliminating the ~200 ms `SCShareableContent`
+/// enumeration on the hot path. When `exclude_own` is true, or when the cache
+/// is cold / invalidated / errors, a fresh enumeration runs automatically.
+pub fn capture_all(monitors: &[MonitorInfo], own_pid: i32, exclude_own: bool) -> Result<Vec<Frame>, String> {
+    let tx = CAPTURE_WORKER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<CaptureReq>();
+        std::thread::Builder::new()
+            .name("capture-worker".into())
+            .spawn(move || {
+                let mut cache: Option<FilterCache> = None;
+                while let Ok(req) = rx.recv() {
+                    let t0 = crate::util::now_ms();
+                    // Worker threads have no autorelease pool of their own;
+                    // draining per capture keeps ScreenCaptureKit temporaries bounded.
+                    let result = objc2::rc::autoreleasepool(|_| {
+                        capture_all_inner(&req.monitors, req.own_pid, req.exclude_own, t0, &mut cache)
+                    });
+                    let _ = req.reply.send(result);
+                }
+            })
+            .expect("spawn capture worker");
+        tx
+    });
+    let (reply_tx, reply_rx) = mpsc::channel();
+    tx.send(CaptureReq {
+        monitors: monitors.to_vec(),
+        own_pid,
+        exclude_own,
+        reply: reply_tx,
+    })
+    .map_err(|_| "抓屏工作线程不可用".to_string())?;
+    reply_rx.recv().map_err(|_| "抓屏任务中断".to_string())?
+}
+
+fn capture_all_inner(
+    monitors: &[MonitorInfo],
+    own_pid: i32,
+    exclude_own: bool,
+    t0: u128,
+    cache: &mut Option<FilterCache>,
+) -> Result<Vec<Frame>, String> {
+    let epoch = DISPLAY_EPOCH.load(Ordering::Relaxed);
+    let mut cache_hit = false;
+
+    // Fast path: when no own windows need exclusion and cached filters cover
+    // every active monitor at the current display epoch, shoot straight away.
+    let raw_images = if !exclude_own {
+        let cached_filters = cache
+            .as_ref()
+            .filter(|c| c.epoch == epoch && monitors.iter().all(|m| c.filters.contains_key(&m.id)))
+            .map(|c| {
+                monitors
+                    .iter()
+                    .map(|m| (m, c.filters[&m.id].clone()))
+                    .collect::<Vec<_>>()
+            });
+        if let Some(pairs) = cached_filters {
+            let pending: Vec<PendingShot> = pairs.into_iter().map(|(m, f)| start_shot(m, f)).collect();
+            match finish_shots(pending) {
+                Ok(images) => {
+                    cache_hit = true;
+                    Some(images)
+                }
+                Err(e) => {
+                    clog!("capture cache shot failed ({e}); refreshing shareable content");
+                    *cache = None;
+                    None
+                }
+            }
+        } else {
+            None
         }
-        clog!("display {} captured in {} ms", monitor.id, crate::util::now_ms() - t);
-        shots.push((monitor.clone(), image, width, height, rgba));
-    }
-    // Ask for windows after the pixels so nothing captured goes missing.
-    let windows = window_list(own_pid);
+    } else {
+        None
+    };
+
+    let raw_images = match raw_images {
+        Some(images) => images,
+        None => {
+            let content = shareable_content()?;
+            // SAFETY: plain getters on the content returned by ScreenCaptureKit.
+            let displays = unsafe { content.displays() };
+            if displays.count() == 0 {
+                // Typical cause: permission granted to an older build of the app, or
+                // granted seconds ago and the change needs a relaunch.
+                return Err("没有可截取的屏幕：如果刚授权过，请退出并重新打开 Cuting 后重试".to_string());
+            }
+            // Refresh the empty-exclusion cache for all current displays so
+            // subsequent idle-state hotkeys can skip `shareable_content()`.
+            let empty = NSArray::<SCWindow>::new();
+            let mut next_filters = HashMap::with_capacity(displays.count());
+            for i in 0..displays.count() {
+                // SAFETY: plain getter + alloc/init on live `SCDisplay`.
+                unsafe {
+                    let display = displays.objectAtIndex(i);
+                    let id = display.displayID();
+                    let filter = SCContentFilter::initWithDisplay_excludingWindows(
+                        SCContentFilter::alloc(),
+                        &display,
+                        &empty,
+                    );
+                    next_filters.insert(id, filter);
+                }
+            }
+            // One shared exclusion list when any own window is on screen.
+            let excluded = if exclude_own { own_windows(&content, own_pid) } else { empty };
+            let need_custom = excluded.count() > 0;
+            let mut pending = Vec::with_capacity(monitors.len());
+            for monitor in monitors {
+                let filter = if !need_custom {
+                    next_filters.get(&monitor.id).cloned()
+                } else {
+                    // SAFETY: objectAtIndex/displayID/alloc/init on live displays.
+                    unsafe {
+                        (0..displays.count())
+                            .map(|i| displays.objectAtIndex(i))
+                            .find(|d| d.displayID() == monitor.id)
+                            .map(|d| {
+                                SCContentFilter::initWithDisplay_excludingWindows(
+                                    SCContentFilter::alloc(),
+                                    &d,
+                                    &excluded,
+                                )
+                            })
+                    }
+                };
+                let Some(filter) = filter else {
+                    clog!("display {} is not shareable, skipping", monitor.id);
+                    continue;
+                };
+                pending.push(start_shot(monitor, filter));
+            }
+            *cache = Some(FilterCache { epoch, filters: next_filters });
+            finish_shots(pending)?
+        }
+    };
+
+    // Ask for windows right after the GPU frames finish, overlapped with pixel
+    // conversion for both single- and multi-display captures.
+    let (shots, windows) = std::thread::scope(|scope| {
+        let handles: Vec<_> = raw_images
+            .into_iter()
+            .map(|(monitor, image, t)| {
+                scope.spawn(move || -> Result<(MonitorInfo, SendImage, usize, usize, Vec<u8>), String> {
+                    let cg = image.get();
+                    let (width, height, rgba) = image_to_rgba(&cg)?;
+                    if (width, height) != (monitor.pixel_width as usize, monitor.pixel_height as usize) {
+                        clog!(
+                            "display {} captured at {width}x{height}, display mode says {}x{}",
+                            monitor.id, monitor.pixel_width, monitor.pixel_height
+                        );
+                    }
+                    clog!("display {} captured in {} ms", monitor.id, crate::util::now_ms() - t);
+                    Ok((monitor, image, width, height, rgba))
+                })
+            })
+            .collect();
+        let windows = window_list(own_pid);
+        let mut shots = Vec::with_capacity(handles.len());
+        for h in handles {
+            shots.push(h.join().map_err(|_| "像素转换线程异常".to_string())??);
+        }
+        Ok::<_, String>((shots, windows))
+    })?;
+
     let frames: Vec<Frame> = shots
         .into_iter()
         .map(|(monitor, image, width, height, rgba)| {
@@ -667,16 +879,21 @@ fn capture_all_inner(monitors: &[MonitorInfo], own_pid: i32, exclude_own: bool, 
                 })
                 .collect();
             Frame {
-                monitor: monitor.clone(),
+                monitor,
                 width,
                 height,
                 rgba: Arc::new(rgba),
                 windows: local,
-                image: SendImage::new(image),
+                image,
             }
         })
         .collect();
-    clog!("captured {} display(s) in {} ms", frames.len(), crate::util::now_ms() - t0);
+    clog!(
+        "captured {} display(s) in {} ms ({})",
+        frames.len(),
+        crate::util::now_ms() - t0,
+        if cache_hit { "cached" } else { "fresh" }
+    );
     Ok(frames)
 }
 
@@ -684,7 +901,8 @@ fn capture_all_inner(monitors: &[MonitorInfo], own_pid: i32, exclude_own: bool, 
 /// density so Retina screenshots keep their on-screen size when placed into
 /// documents (chat apps ignore it and paste at pixel size, which is also fine).
 pub fn encode_png(rgba: &[u8], width: u32, height: u32, pixels_per_point: f64) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
+    let estimated = (width as usize).saturating_mul(height as usize) / 2;
+    let mut out = Vec::with_capacity(estimated.clamp(4096, 16 * 1024 * 1024));
     let mut encoder = png::Encoder::new(&mut out, width, height);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_compression(png::Compression::Fast);
@@ -876,6 +1094,9 @@ pub fn render_magnifier(
 /// display — the gap between two screens — are filled dark. Frames are
 /// resampled to the highest scale; single-scale setups pay nothing.
 pub fn union_frame(frames: &[Frame]) -> Option<Frame> {
+    if frames.len() == 1 {
+        return Some(frames[0].clone());
+    }
     let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
     let mut max_scale = f64::MIN;
     for frame in frames {
@@ -892,13 +1113,14 @@ pub fn union_frame(frames: &[Frame]) -> Option<Frame> {
     let width = (union.w * max_scale).round() as usize;
     let height = (union.h * max_scale).round() as usize;
     // Gaps between displays: a dark shade reads as "desktop behind the mask".
-    let mut rgba = vec![26u8; width * height * 4];
+    let mut rgba = vec![0u8; width * height * 4];
     for chunk in rgba.chunks_exact_mut(4) {
-        chunk[3] = 255;
+        chunk.copy_from_slice(&[26, 26, 26, 255]);
     }
     for frame in frames {
         let factor = max_scale / frame.scale();
-        let (fw, fh) = (frame.width as usize, frame.height as usize);
+        let inv_factor = 1.0 / factor;
+        let (fw, fh) = (frame.width, frame.height);
         let (w, h) = ((fw as f64 * factor).round() as usize, (fh as f64 * factor).round() as usize);
         let ox = ((frame.monitor.rect.x - union.x) * max_scale).round() as usize;
         let oy = ((frame.monitor.rect.y - union.y) * max_scale).round() as usize;
@@ -912,10 +1134,11 @@ pub fn union_frame(frames: &[Frame]) -> Option<Frame> {
                 rgba[dst_start..dst_start + len].copy_from_slice(&frame.rgba[src_start..src_start + len]);
             } else {
                 // Nearest-neighbour resample row: crisp for the backdrop.
+                let sy = ((row as f64 * inv_factor) as usize).min(fh - 1);
+                let src_row = sy * fw;
                 for (dx, slot) in rgba[dst_start..dst_start + len].chunks_exact_mut(4).enumerate() {
-                    let sx = ((dx as f64 / factor) as usize).min(fw - 1);
-                    let sy = ((row as f64 / factor) as usize).min(fh - 1);
-                    let src = (sy * fw + sx) * 4;
+                    let sx = ((dx as f64 * inv_factor) as usize).min(fw - 1);
+                    let src = (src_row + sx) * 4;
                     slot.copy_from_slice(&frame.rgba[src..src + 4]);
                 }
             }
@@ -1071,5 +1294,80 @@ mod tests {
         // Square and zero dims: unchanged.
         assert_eq!(align_pixel_dims(1000.0, 1000.0, 2000, 2000), (2000, 2000));
         assert_eq!(align_pixel_dims(1080.0, 1920.0, 0, 0), (0, 0));
+    }
+
+    #[test]
+    fn swizzle_rows_handles_all_orders_and_padded_stride() {
+        // 2x2 image with 12-byte stride (4 bytes padding per row).
+        let src = [
+            10, 20, 30, 40, 50, 60, 70, 80, 99, 99, 99, 99,
+            11, 22, 33, 44, 55, 66, 77, 88, 99, 99, 99, 99,
+        ];
+        let mut out = vec![0u8; 2 * 2 * 4];
+        swizzle_rows::<2, 1, 0>(&src, &mut out, 2, 2, 12);
+        assert_eq!(
+            out,
+            vec![
+                30, 20, 10, 255, 70, 60, 50, 255,
+                33, 22, 11, 255, 77, 66, 55, 255,
+            ]
+        );
+        swizzle_rows::<0, 1, 2>(&src, &mut out, 2, 2, 12);
+        assert_eq!(&out[0..4], &[10, 20, 30, 255]);
+        swizzle_rows::<1, 2, 3>(&src, &mut out, 2, 2, 12);
+        assert_eq!(&out[0..4], &[20, 30, 40, 255]);
+        swizzle_rows::<3, 2, 1>(&src, &mut out, 2, 2, 12);
+        assert_eq!(&out[0..4], &[40, 30, 20, 255]);
+    }
+
+    #[test]
+    fn union_frame_zero_copy_single_and_composites_mixed_scale() {
+        let single = test_frame(16, 12, 8.0, 6.0);
+        let u = union_frame(std::slice::from_ref(&single)).unwrap();
+        assert!(Arc::ptr_eq(&single.rgba, &u.rgba));
+        assert_eq!((u.width, u.height), (16, 12));
+
+        // Left display: 2x Retina at (0, 0), logical 4x4 -> 8x8 px (red).
+        let m1 = MonitorInfo {
+            id: 1,
+            rect: Rect::new(0.0, 0.0, 4.0, 4.0),
+            scale: 2.0,
+            pixel_width: 8,
+            pixel_height: 8,
+            is_main: true,
+        };
+        let f1 = Frame::from_rgba(m1, 8, 8, [200, 10, 20, 255].repeat(64));
+        // Right display: 1x at (6, 0), logical 4x4 -> 4x4 px (blue), leaving a 2pt (4px) gap.
+        let m2 = MonitorInfo {
+            id: 2,
+            rect: Rect::new(6.0, 0.0, 4.0, 4.0),
+            scale: 1.0,
+            pixel_width: 4,
+            pixel_height: 4,
+            is_main: false,
+        };
+        let f2 = Frame::from_rgba(m2, 4, 4, [10, 20, 220, 255].repeat(16));
+        let u2 = union_frame(&[f1, f2]).unwrap();
+        assert_eq!((u2.width, u2.height), (20, 8));
+        let px = |x: usize, y: usize| &u2.rgba[(y * u2.width + x) * 4..(y * u2.width + x) * 4 + 4];
+        assert_eq!(px(0, 0), &[200, 10, 20, 255]); // display 1
+        assert_eq!(px(9, 4), &[26, 26, 26, 255]);  // gap between displays
+        assert_eq!(px(15, 7), &[10, 20, 220, 255]); // display 2 upscaled 2x
+    }
+
+    #[test]
+    fn image_to_rgba_region_matches_full_crop_and_rejects_oob() {
+        let frame = test_frame(16, 12, 8.0, 6.0);
+        let region = IRect { x: 3, y: 2, w: 7, h: 5 };
+        let (w, h, cropped) = image_to_rgba_region(&frame.cg_image(), &region).unwrap();
+        assert_eq!((w, h), (7, 5));
+        let mut expected = frame.crop_rgba(&region);
+        // `image_to_rgba_region` outputs opaque pixels (alpha = 255), matching `image_to_rgba`.
+        for px in expected.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        assert_eq!(cropped, expected);
+        assert!(image_to_rgba_region(&frame.cg_image(), &IRect { x: 10, y: 0, w: 7, h: 4 }).is_err());
+        assert!(image_to_rgba_region(&frame.cg_image(), &IRect { x: -1, y: 0, w: 4, h: 4 }).is_err());
     }
 }

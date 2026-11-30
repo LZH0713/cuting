@@ -15,7 +15,6 @@ mod translate;
 mod tray;
 mod util;
 
-use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
 
@@ -34,11 +33,6 @@ pub struct AppState {
     pub magnifier_on: AtomicBool,
     /// Running the automated self test: windows stay out of the user's way.
     pub selftest: bool,
-    /// Overlay labels -> last JS heartbeat (ms epoch). A session presented to
-    /// a page whose heartbeats don't resume is dead (its webview wedged at
-    /// startup) and gets recreated — a dead page used to strand a frozen
-    /// screenshot over the whole desktop.
-    pub page_heartbeats: Mutex<HashMap<String, u64>>,
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -91,7 +85,6 @@ pub fn run() {
             commands::copy_text,
             commands::start_capture,
             commands::log_message,
-            commands::page_heartbeat,
             selftest::selftest_report,
         ]);
     // The single-instance lock is keyed by the app identifier. The self test
@@ -127,7 +120,6 @@ pub fn run() {
                 pending_result: Mutex::new(None),
                 magnifier_on: AtomicBool::new(false),
                 selftest,
-                page_heartbeats: Mutex::new(HashMap::new()),
             });
             // Menu bar app (LSUIElement already keeps it out of the Dock): the
             // tray is the entry point.
@@ -148,6 +140,7 @@ pub fn run() {
                 }
                 tray::create(app)?;
                 overlay::prewarm(app.handle());
+                overlay::install_display_reconfiguration(app.handle());
                 ocr::prewarm(ocr_langs);
                 // Quiet update check a few seconds in, so a slow network never
                 // delays startup. The result surfaces in the settings window.
@@ -169,5 +162,13 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
 
-    app.run(|_, _| {});
+    app.run(|_app, event| {
+        // Menu bar app stays alive when hidden overlay windows are recycled or
+        // regular windows close; explicit `app.exit(0)` passes `code: Some(_)`.
+        if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
+            if code.is_none() {
+                api.prevent_exit();
+            }
+        }
+    });
 }

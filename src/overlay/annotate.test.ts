@@ -122,6 +122,30 @@ describe('Annotator — 操作序列', () => {
     expect(committed.canvas.height).toBe(400);
     expect(committed.canvas.style.width).toBe('300px');
   });
+
+  it('pen 实时绘制采用 O(1) 增量追加，highlighter 保持全量重绘避免叠加变深', () => {
+    const { live, anno } = setup();
+    anno.begin('pen', '#ef4444', 2, 0, 0);
+    anno.extend(10, 0);
+    anno.extend(20, 10);
+    const clearsAt3 = live.calls.get('clearRect')?.length ?? 0;
+    const curvesAt3 = live.calls.get('quadraticCurveTo')?.length ?? 0;
+    anno.extend(30, 20);
+    anno.extend(40, 10);
+    anno.extend(50, 30);
+    // 第 4/5/6 个点不再清空 live 画布，且每点只画 1 段曲线
+    expect(live.calls.get('clearRect')?.length).toBe(clearsAt3);
+    expect(live.calls.get('quadraticCurveTo')?.length).toBe(curvesAt3 + 3);
+    anno.commit();
+
+    const hl = setup();
+    hl.anno.begin('highlighter', '#facc15', 4, 0, 0);
+    hl.anno.extend(10, 0);
+    hl.anno.extend(20, 10);
+    const hlClears = hl.live.calls.get('clearRect')?.length ?? 0;
+    hl.anno.extend(30, 20);
+    expect(hl.live.calls.get('clearRect')?.length).toBe(hlClears + 1);
+  });
 });
 
 describe('Annotator — 导出坐标', () => {
@@ -133,6 +157,18 @@ describe('Annotator — 导出坐标', () => {
     const created = stubDocument();
     const { anno } = setup();
     expect(anno.exportBase64(100, 100)).toBeNull();
+    expect(created).toHaveLength(0);
+  });
+
+  it('committed 尺寸已匹配目标像素时直接导出，不再重建离屏画布', () => {
+    const created = stubDocument();
+    const { anno } = setup();
+    anno.resize(300, 200);
+    anno.begin('rect', '#ef4444', 2, 10, 10);
+    anno.extend(50, 50);
+    anno.commit();
+
+    expect(anno.exportBase64(600, 400)).toBe('QUJD');
     expect(created).toHaveLength(0);
   });
 

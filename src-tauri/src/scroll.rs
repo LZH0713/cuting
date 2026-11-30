@@ -144,14 +144,38 @@ pub mod stitch {
             return (None, f64::INFINITY);
         }
         let pairs = strip / 2;
-        let cols: Vec<usize> = (0..width).step_by(COL_STEP).collect();
-        let gray = |px: &[u8]| (px[0] as i64 * 3 + px[1] as i64 * 4 + px[2] as i64) / 8;
+        let ncols = (width + COL_STEP - 1) / COL_STEP;
+        let gray = |px: &[u8]| -> u8 { ((px[0] as u16 * 3 + px[1] as u16 * 4 + px[2] as u16) >> 3) as u8 };
         // A pair-blurred sample: the average of rows `row` and `row + 1`.
-        let blurred = |buf: &[u8], row: usize, col: usize| -> i64 {
-            (gray(&buf[(row * width + col) * 4..]) + gray(&buf[((row + 1) * width + col) * 4..])) / 2
+        let blurred = |buf: &[u8], row: usize, col: usize| -> u8 {
+            let g0 = gray(&buf[(row * width + col) * 4..]) as u16;
+            let g1 = gray(&buf[((row + 1) * width + col) * 4..]) as u16;
+            ((g0 + g1) >> 1) as u8
         };
-        let samples = (pairs * cols.len()) as i64;
+        let samples = (pairs * ncols) as i64;
         let gate = MEAN_DIFF_MAX * samples;
+
+        // Precompute pair-blurred grayscale values for `frame` once into a
+        // contiguous `u8` table so every candidate search does linear memory
+        // reads that auto-vectorize cleanly instead of strided RGBA lookups.
+        let mut frame_blur = vec![0u8; (frame_h - 1) * ncols];
+        let mut prev_gray = vec![0u8; ncols];
+        for (c, slot) in prev_gray.iter_mut().enumerate() {
+            *slot = gray(&frame[c * COL_STEP * 4..]);
+        }
+        for r in 0..(frame_h - 1) {
+            let next_row = (r + 1) * width;
+            let dst = &mut frame_blur[r * ncols..(r + 1) * ncols];
+            for (c, (prev, out)) in prev_gray.iter_mut().zip(dst.iter_mut()).enumerate() {
+                let g = gray(&frame[(next_row + c * COL_STEP) * 4..]);
+                *out = ((*prev as u16 + g as u16) >> 1) as u8;
+                *prev = g;
+            }
+        }
+
+        // Reusable strip buffers across anchor walks.
+        let mut strip_px = vec![0u8; pairs * ncols];
+        let mut verify_px = Vec::new();
 
         // Walk the strip anchor up from the bottom until it holds texture.
         let mut best_overall = f64::INFINITY;
@@ -159,16 +183,16 @@ pub mod stitch {
         let floor = stitched_h.saturating_sub(WALK_LIMIT).min(y0);
         loop {
             // The strip at anchor `y0`, pair-blurred, downsampled to columns.
-            let mut strip_px = vec![0i64; pairs * cols.len()];
-            for (k, row) in strip_px.chunks_mut(cols.len()).enumerate() {
+            for (k, row) in strip_px.chunks_exact_mut(ncols).enumerate() {
                 let base = y0 + k * 2;
-                for (c, col) in cols.iter().enumerate() {
-                    row[c] = blurred(stitched, base, *col);
+                for (c, slot) in row.iter_mut().enumerate() {
+                    *slot = blurred(stitched, base, c * COL_STEP);
                 }
             }
             // A featureless strip (a UI row's padding) matches anywhere.
-            let mean = strip_px.iter().sum::<i64>() / samples;
-            let flat = strip_px.iter().all(|&v| (v - mean).abs() < FLAT_DIFF);
+            let sum: i64 = strip_px.iter().map(|&v| v as i64).sum();
+            let mean = sum / samples;
+            let flat = strip_px.iter().all(|&v| (v as i64 - mean).abs() < FLAT_DIFF);
 
             let mut best_sad = i64::MAX;
             let mut best: Option<usize> = None;
@@ -184,15 +208,20 @@ pub mod stitch {
                     // excluding it here would let periodic content win with a
                     // wrong, non-zero offset on identical frames.
                     let Some(d) = y0.checked_sub(s) else { continue };
+                    let limit = best_sad.min(gate);
                     let mut sad = 0i64;
-                    for (k, row) in strip_px.chunks(cols.len()).enumerate() {
-                        let base = s + k * 2;
-                        for (c, col) in cols.iter().enumerate() {
-                            sad += (blurred(frame, base, *col) - row[c]).abs();
-                        }
+                    for (k, srow) in strip_px.chunks_exact(ncols).enumerate() {
+                        let base = (s + k * 2) * ncols;
+                        let frow = &frame_blur[base..base + ncols];
+                        let row_sad: u32 = frow
+                            .iter()
+                            .zip(srow.iter())
+                            .map(|(&f, &r)| f.abs_diff(r) as u32)
+                            .sum();
+                        sad += row_sad as i64;
                         // Already worse than the best candidate or beyond the
                         // gate: no point scanning the rest of this candidate.
-                        if sad >= best_sad.min(gate) {
+                        if sad >= limit {
                             break;
                         }
                     }
@@ -216,24 +245,29 @@ pub mod stitch {
                 let verified = s < VERIFY_OFFSET || {
                     let y0v = y0 - VERIFY_OFFSET;
                     let sv = s - VERIFY_OFFSET;
-                    let mut vs = vec![0i64; pairs * cols.len()];
-                    for (k, row) in vs.chunks_mut(cols.len()).enumerate() {
+                    verify_px.resize(pairs * ncols, 0);
+                    for (k, row) in verify_px.chunks_exact_mut(ncols).enumerate() {
                         let base = y0v + k * 2;
-                        for (c, col) in cols.iter().enumerate() {
-                            row[c] = blurred(stitched, base, *col);
+                        for (c, slot) in row.iter_mut().enumerate() {
+                            *slot = blurred(stitched, base, c * COL_STEP);
                         }
                     }
-                    let vmean = vs.iter().sum::<i64>() / samples;
-                    let vflat = vs.iter().all(|&v| (v - vmean).abs() < FLAT_DIFF);
+                    let vsum: i64 = verify_px.iter().map(|&v| v as i64).sum();
+                    let vmean = vsum / samples;
+                    let vflat = verify_px.iter().all(|&v| (v as i64 - vmean).abs() < FLAT_DIFF);
                     if vflat {
                         true // nothing to check against; accept the primary
                     } else {
                         let mut vsad = 0i64;
-                        for (k, row) in vs.chunks(cols.len()).enumerate() {
-                            let base = sv + k * 2;
-                            for (c, col) in cols.iter().enumerate() {
-                                vsad += (blurred(frame, base, *col) - row[c]).abs();
-                            }
+                        for (k, vrow) in verify_px.chunks_exact(ncols).enumerate() {
+                            let base = (sv + k * 2) * ncols;
+                            let frow = &frame_blur[base..base + ncols];
+                            let row_sad: u32 = frow
+                                .iter()
+                                .zip(vrow.iter())
+                                .map(|(&f, &r)| f.abs_diff(r) as u32)
+                                .sum();
+                            vsad += row_sad as i64;
                         }
                         vsad < gate
                     }
@@ -660,8 +694,8 @@ fn stop(app: &AppHandle, wait: bool) -> Option<Arc<Job>> {
     Some(job)
 }
 
-/// Take the floating windows down and tell any panel page the session ended
-/// (the null event also lifts a stuck busy flag in the panel).
+/// Take the floating windows down and destroy them so their WebContent
+/// processes don't stay resident after a long screenshot finishes.
 fn teardown(app: &AppHandle) {
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
@@ -670,10 +704,17 @@ fn teardown(app: &AppHandle) {
                 if let Some(ns) = crate::overlay::ns_window(&window) {
                     ns.orderOut(None);
                 }
+                let _ = window.destroy();
             }
         }
     });
     let _ = app.emit("scroll-progress", serde_json::Value::Null);
+    // Once the tall canvas buffer has been dropped (after clipboard/PNG encode),
+    // return freed empty large pages to macOS instead of waiting for lazy reclaim.
+    tauri::async_runtime::spawn(async {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        crate::util::release_unused_memory();
+    });
 }
 
 /// The capture loop: watch the region, stitch whatever is new, report. Runs on
@@ -688,14 +729,16 @@ fn spawn_loop(app: AppHandle, job: Arc<Job>) {
     std::thread::spawn(move || {
         let mut misses = 0u32;
         let mut ticks = 0u32;
-        // The outline and panel windows exist for the whole session, so their
-        // ids (and thus the exclusion filter) are stable.
-        let exclude = exclude_window_ids(&app);
+        let mut exclude: Vec<u32> = Vec::new();
         // ScreenCaptureKit state is expensive: enumerate shareable content,
         // build the filter and configuration exactly once per session.
         let mut capturer: Option<capture::RegionCapturer> = None;
         let mut full_fallback = false;
         let mut validated = false;
+        // True once the current static screen has already been matched against
+        // the canvas — avoids cloning frames and rescanning every 150 ms while
+        // the user pauses scrolling.
+        let mut matched_anchor = false;
         while !job.stop.load(Ordering::Relaxed) {
             std::thread::sleep(TICK);
             if job.stop.load(Ordering::Relaxed) {
@@ -708,6 +751,9 @@ fn spawn_loop(app: AppHandle, job: Arc<Job>) {
                 frame_result = Ok(tf[i].clone());
             } else {
                 if capturer.is_none() {
+                    // Read live outline/panel window IDs after `ensure_windows`
+                    // has had a chance to create them on the main thread.
+                    exclude = exclude_window_ids(&app);
                     let built = if full_fallback {
                         capture::RegionCapturer::new_full(&job.monitor, &job.region_px)
                     } else {
@@ -773,15 +819,13 @@ fn spawn_loop(app: AppHandle, job: Arc<Job>) {
                         let strip_rows = 24.min(job.image.lock().map(|i| i.height).unwrap_or(0));
                         dump_debug_frame(&job, &frame, &[0u8; 0], w, frame_h, strip_rows);
                     }
-                    *lock(&job.last_frame) = Some(frame.clone());
-                    if settled {
+                    if !settled {
+                        matched_anchor = false;
+                        *lock(&job.last_frame) = Some(frame);
+                    } else if !matched_anchor {
                         // Match and extract the debug strip under the lock,
                         // then release it: the dump helper writes files and
-                        // must never re-lock (it would self-deadlock). Both
-                        // the log and the strip are debug-only: a session
-                        // parked on a static screen settles every tick, and
-                        // this block would otherwise write a log line (file
-                        // IO) and memcpy w*24*4 bytes per tick for nothing.
+                        // must never re-lock (it would self-deadlock).
                         let debug = job.debug_dir.is_some();
                         let (found, strip, strip_rows) = {
                             let image = lock(&job.image);
@@ -805,33 +849,38 @@ fn spawn_loop(app: AppHandle, job: Arc<Job>) {
                             (found, strip, strip_rows)
                         };
                         dump_debug_frame(&job, &frame, &strip, w, frame_h, strip_rows);
-                        let mut image = lock(&job.image);
-                        match found {
-                            Some(offset) if offset > 0 && offset + frame_h > image.height => {
-                                let old_h = image.height;
-                                image.append(&frame, frame_h, offset);
-                                let height = image.height;
-                                let new_rows = height - old_h;
-                                drop(image);
-                                job.frames.fetch_add(1, Ordering::Relaxed);
-                                job.last_growth.store(now_ms() as u64, Ordering::Relaxed);
-                                clog!("scroll: +{new_rows} px → {height} px");
-                                emit_progress(&app, &job);
-                                if height >= MAX_HEIGHT_PX {
-                                    clog!("scroll capture hit the {MAX_HEIGHT_PX}px cap, saving");
-                                    job.stop.store(true, Ordering::Relaxed);
-                                    // `save` encodes on the blocking pool and only
-                                    // hops to the main thread for the dialog.
-                                    let handle = app.clone();
-                                    tauri::async_runtime::spawn(async move {
-                                        if let Err(e) = save(&handle).await {
-                                            clog!("scroll auto-save failed: {e}");
-                                        }
-                                    });
-                                    break;
+                        let mut hit_cap = false;
+                        {
+                            let mut image = lock(&job.image);
+                            if let Some(offset) = found {
+                                if offset > 0 && offset + frame_h > image.height {
+                                    let old_h = image.height;
+                                    image.append(&frame, frame_h, offset);
+                                    let height = image.height;
+                                    let new_rows = height - old_h;
+                                    drop(image);
+                                    job.frames.fetch_add(1, Ordering::Relaxed);
+                                    job.last_growth.store(now_ms() as u64, Ordering::Relaxed);
+                                    clog!("scroll: +{new_rows} px → {height} px");
+                                    emit_progress(&app, &job);
+                                    if height >= MAX_HEIGHT_PX {
+                                        clog!("scroll capture hit the {MAX_HEIGHT_PX}px cap, saving");
+                                        job.stop.store(true, Ordering::Relaxed);
+                                        let handle = app.clone();
+                                        tauri::async_runtime::spawn(async move {
+                                            if let Err(e) = save(&handle).await {
+                                                clog!("scroll auto-save failed: {e}");
+                                            }
+                                        });
+                                        hit_cap = true;
+                                    }
                                 }
                             }
-                            _ => {}
+                        }
+                        matched_anchor = true;
+                        *lock(&job.last_frame) = Some(frame);
+                        if hit_cap {
+                            break;
                         }
                     }
                 }

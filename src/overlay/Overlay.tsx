@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 import { call, type Rect, type StartPayload } from '../lib/ipc';
@@ -151,6 +151,11 @@ export function Overlay({ monitorId }: { monitorId: number }) {
   const [annoCounts, setAnnoCounts] = useState({ undo: 0, redo: 0 });
   const [textEdit, setTextEdit] = useState<{ x: number; y: number; value: string } | null>(null);
 
+  const overlayRef = useRef<HTMLDivElement>(null);
+  const dimTopRef = useRef<HTMLDivElement>(null);
+  const dimBottomRef = useRef<HTMLDivElement>(null);
+  const dimLeftRef = useRef<HTMLDivElement>(null);
+  const dimRightRef = useRef<HTMLDivElement>(null);
   const boxRef = useRef<HTMLDivElement>(null);
   const hoverRef = useRef<HTMLDivElement>(null);
   const sizeRef = useRef<HTMLDivElement>(null);
@@ -163,6 +168,13 @@ export function Overlay({ monitorId }: { monitorId: number }) {
   const payloadRef = useRef<StartPayload | null>(null);
   const selRef = useRef<Rect | null>(null);
   const dragRef = useRef<Drag | null>(null);
+  const pendingDragRef = useRef<{ x: number; y: number } | null>(null);
+  const dragRafRef = useRef(0);
+  const sizeWidthRef = useRef(0);
+  const sizeTextLenRef = useRef(0);
+  const toolbarSizeRef = useRef<{ w: number; h: number } | null>(null);
+  const hoverRectRef = useRef<Rect | null>(null);
+  const ringSizeRef = useRef(0);
   const phaseRef = useRef<Phase>('select');
   const busyRef = useRef(false);
   const annoRef = useRef<Annotator | null>(null);
@@ -171,6 +183,14 @@ export function Overlay({ monitorId }: { monitorId: number }) {
   const annoWidthRef = useRef(1);
   const drawingRef = useRef(false);
   const textEditRef = useRef<{ x: number; y: number } | null>(null);
+
+  const cancelPendingDrag = () => {
+    if (dragRafRef.current) {
+      cancelAnimationFrame(dragRafRef.current);
+      dragRafRef.current = 0;
+    }
+    pendingDragRef.current = null;
+  };
 
   const setBusyBoth = (next: boolean) => {
     busyRef.current = next;
@@ -182,6 +202,17 @@ export function Overlay({ monitorId }: { monitorId: number }) {
     setAnnoCounts(a ? { undo: a.opCount, redo: a.redoCount } : { undo: 0, redo: 0 });
   };
 
+  const syncDragClass = (kind: Drag['kind'] | null) => {
+    const el = overlayRef.current;
+    if (!el) return;
+    el.classList.toggle('dragging', kind !== null);
+    if (kind) {
+      el.dataset.drag = kind;
+    } else {
+      delete el.dataset.drag;
+    }
+  };
+
   /**
    * Tell Rust which phase we're in (the native magnifier only runs in select)
    * and repaint: the toolbar's visibility depends on the phase, so it must
@@ -190,6 +221,7 @@ export function Overlay({ monitorId }: { monitorId: number }) {
   const setPhase = (next: Phase) => {
     if (phaseRef.current === next) return;
     phaseRef.current = next;
+    overlayRef.current?.classList.toggle('selecting', next === 'select');
     paint(selRef.current);
     void call('set_overlay_phase', { phase: next }).catch(() => {});
   };
@@ -201,48 +233,121 @@ export function Overlay({ monitorId }: { monitorId: number }) {
   };
 
   const hideHover = () => {
-    if (hoverRef.current) hoverRef.current.style.display = 'none';
+    hoverRectRef.current = null;
+    if (hoverRef.current && hoverRef.current.style.display !== 'none') {
+      hoverRef.current.style.display = 'none';
+    }
   };
 
-  /** Push the current selection (or its absence) to the DOM. */
+  /** Push the current selection (or its absence) to the DOM without per-frame layout thrashing. */
   const paint = (r: Rect | null) => {
     const box = boxRef.current;
     if (!box) return;
     if (!r || r.w < 0.5 || r.h < 0.5) {
+      for (const el of [dimTopRef.current, dimBottomRef.current, dimLeftRef.current, dimRightRef.current]) {
+        if (el) el.style.display = 'none';
+      }
       box.style.display = 'none';
       if (sizeRef.current) sizeRef.current.style.display = 'none';
       if (toolbarRef.current) toolbarRef.current.style.display = 'none';
+      sizeWidthRef.current = 0;
+      sizeTextLenRef.current = 0;
       return;
     }
     const p = payloadRef.current;
+
+    // Measure size badge and toolbar (only when shown or text length / layout
+    // changed) BEFORE mutating box width/height so WebKit never reflows the
+    // selection box and its canvases synchronously.
+    const size = sizeRef.current;
+    let sizeLabel = '';
+    if (size) {
+      const scale = p?.scale ?? 1;
+      const px = scale !== 1 ? ` (${Math.round(r.w * scale)} × ${Math.round(r.h * scale)})` : '';
+      sizeLabel = `${Math.round(r.w)} × ${Math.round(r.h)}${px}`;
+      const wasHidden = size.style.display === 'none';
+      if (wasHidden) size.style.display = 'block';
+      if (size.textContent !== sizeLabel) size.textContent = sizeLabel;
+      // `.size` uses `tabular-nums`, so equal-length strings have equal width.
+      if (wasHidden || sizeLabel.length !== sizeTextLenRef.current || sizeWidthRef.current === 0) {
+        sizeTextLenRef.current = sizeLabel.length;
+        sizeWidthRef.current = size.offsetWidth;
+      }
+    }
+
+    const toolbar = toolbarRef.current;
+    let toolbarMetrics: { w: number; h: number } | null = null;
+    if (toolbar && phaseRef.current === 'toolbar' && p) {
+      const wasHidden = toolbar.style.display === 'none';
+      if (wasHidden) toolbar.style.display = 'flex';
+      if (wasHidden || !toolbarSizeRef.current) {
+        toolbarSizeRef.current = { w: toolbar.offsetWidth, h: toolbar.offsetHeight };
+      }
+      toolbarMetrics = toolbarSizeRef.current;
+    } else if (toolbar && toolbar.style.display !== 'none') {
+      toolbar.style.display = 'none';
+    }
+
+    // Four solid-color divs around the cutout: CoreAnimation composites solid
+    // CALayers with zero pixel backing store (unlike a full-screen 5K SVG or
+    // 100,000px box-shadow). Snap edges to device pixels to prevent subpixel seams.
+    const dimTop = dimTopRef.current;
+    const dimBottom = dimBottomRef.current;
+    const dimLeft = dimLeftRef.current;
+    const dimRight = dimRightRef.current;
+    if (dimTop && dimBottom && dimLeft && dimRight) {
+      const sw = p?.width ?? window.innerWidth;
+      const sh = p?.height ?? window.innerHeight;
+      const scale = p?.scale ?? 1;
+      const snap = (v: number) => Math.round(v * scale) / scale;
+      const hx0 = snap(clamp(r.x, 0, sw));
+      const hy0 = snap(clamp(r.y, 0, sh));
+      const hx1 = snap(clamp(r.x + r.w, 0, sw));
+      const hy1 = snap(clamp(r.y + r.h, 0, sh));
+      const midH = Math.max(0, hy1 - hy0);
+
+      dimTop.style.display = hy0 > 0 ? 'block' : 'none';
+      dimTop.style.width = `${sw}px`;
+      dimTop.style.height = `${hy0}px`;
+
+      const botH = Math.max(0, sh - hy1);
+      dimBottom.style.display = botH > 0 ? 'block' : 'none';
+      dimBottom.style.transform = `translate(0px, ${hy1}px)`;
+      dimBottom.style.width = `${sw}px`;
+      dimBottom.style.height = `${botH}px`;
+
+      dimLeft.style.display = hx0 > 0 && midH > 0 ? 'block' : 'none';
+      dimLeft.style.transform = `translate(0px, ${hy0}px)`;
+      dimLeft.style.width = `${hx0}px`;
+      dimLeft.style.height = `${midH}px`;
+
+      const rightW = Math.max(0, sw - hx1);
+      dimRight.style.display = rightW > 0 && midH > 0 ? 'block' : 'none';
+      dimRight.style.transform = `translate(${hx1}px, ${hy0}px)`;
+      dimRight.style.width = `${rightW}px`;
+      dimRight.style.height = `${midH}px`;
+    }
+
     box.style.display = 'block';
     box.style.transform = `translate(${r.x}px, ${r.y}px)`;
     box.style.width = `${r.w}px`;
     box.style.height = `${r.h}px`;
 
-    const size = sizeRef.current;
     if (size) {
-      const scale = p?.scale ?? 1;
-      const px = scale !== 1 ? ` (${Math.round(r.w * scale)} × ${Math.round(r.h * scale)})` : '';
       const below = r.y + r.h + 24 < (p?.height ?? Infinity);
-      size.style.display = 'block';
-      size.textContent = `${Math.round(r.w)} × ${Math.round(r.h)}${px}`;
       // Sit just outside the bottom-right corner, tucking inside when the
       // selection reaches the right edge of the screen.
-      const outside = r.x + r.w + 6 + size.offsetWidth < (p?.width ?? Infinity);
-      const left = outside ? r.x + r.w + 6 : r.x + r.w - size.offsetWidth - 4;
+      const outside = r.x + r.w + 6 + sizeWidthRef.current < (p?.width ?? Infinity);
+      const left = outside ? r.x + r.w + 6 : r.x + r.w - sizeWidthRef.current - 4;
       size.style.transform = `translate(${left}px, ${below ? r.y + r.h + 4 : r.y - 22}px)`;
     }
 
-    const toolbar = toolbarRef.current;
-    if (toolbar && phaseRef.current === 'toolbar' && p) {
-      toolbar.style.display = 'flex';
-      const tw = toolbar.offsetWidth;
-      const th = toolbar.offsetHeight;
+    if (toolbar && toolbarMetrics && p) {
+      const { w: tw, h: th } = toolbarMetrics;
       // Hang off the bottom-right corner: a drag ends there, so the actions
       // land right under the released cursor. Flip above when there is no
       // room below, clamped to the screen.
-      let left = clamp(r.x + r.w - tw, 4, Math.max(4, p.width - tw - 4));
+      const left = clamp(r.x + r.w - tw, 4, Math.max(4, p.width - tw - 4));
       let top = r.y + r.h + 6;
       if (top + th > p.height - 4) top = r.y - th - 6;
       if (top < 4) top = r.y + r.h - th - 6;
@@ -256,21 +361,32 @@ export function Overlay({ monitorId }: { monitorId: number }) {
   };
 
   const reset = () => {
+    cancelPendingDrag();
     payloadRef.current = null;
     selRef.current = null;
     dragRef.current = null;
-    // The page is reused across sessions, so the canvases keep their bitmap
-    // until told otherwise — wipe the previous session's strokes with it.
+    toolbarSizeRef.current = null;
+    ringSizeRef.current = 0;
+    if (brushRingRef.current) brushRingRef.current.style.display = 'none';
+    // The page is reused across sessions; resetting canvas width/height to 0
+    // releases WebKit's GPU/RAM bitmap backing store rather than just clearing pixels.
     annoRef.current?.clear();
     annoRef.current = null;
     for (const c of [committedRef.current, liveRef.current]) {
-      c?.getContext('2d')?.clearRect(0, 0, c.width, c.height);
+      if (c) {
+        c.width = 0;
+        c.height = 0;
+        c.style.width = '';
+        c.style.height = '';
+      }
     }
     annoToolRef.current = null;
     drawingRef.current = false;
     textEditRef.current = null;
     setPayload(null);
     phaseRef.current = 'select';
+    overlayRef.current?.classList.add('selecting');
+    syncDragClass(null);
     setBusyBoth(false);
     setError(null);
     setInteracting(false);
@@ -443,19 +559,23 @@ export function Overlay({ monitorId }: { monitorId: number }) {
 
   // ------------------------------------------------------------------ pointer
 
-  const localPoint = (e: React.PointerEvent | React.MouseEvent) => {
-    const rect = e.currentTarget.getBoundingClientRect();
-    return { x: e.clientX - rect.left, y: e.clientY - rect.top };
-  };
+  // `.overlay` is `position: fixed; inset: 0`, so viewport coordinates equal
+  // overlay-local coordinates without triggering a `getBoundingClientRect()` reflow.
+  const localPoint = (e: React.PointerEvent | React.MouseEvent) => ({ x: e.clientX, y: e.clientY });
 
   const applyHover = (x: number, y: number, p: StartPayload) => {
     const hover = hoverRef.current;
     if (!hover) return;
     const w = windowAt(x, y, p);
     if (!w || w.w < 8 || w.h < 8 || (selRef.current && inside(selRef.current, x, y))) {
-      hover.style.display = 'none';
+      hideHover();
       return;
     }
+    const prev = hoverRectRef.current;
+    if (prev && prev.x === w.x && prev.y === w.y && prev.w === w.w && prev.h === w.h) {
+      return;
+    }
+    hoverRectRef.current = w;
     hover.style.display = 'block';
     hover.style.transform = `translate(${w.x}px, ${w.y}px)`;
     hover.style.width = `${w.w}px`;
@@ -501,6 +621,7 @@ export function Overlay({ monitorId }: { monitorId: number }) {
       drag = { kind: 'new', startX: x, startY: y, origin: { x, y, w: 0, h: 0 }, moved: false };
     }
     dragRef.current = drag;
+    syncDragClass(drag.kind);
     setInteracting(true);
     e.currentTarget.setPointerCapture(e.pointerId);
     // Other screens sync with this drag: cleared on a fresh drag, or told the
@@ -522,10 +643,18 @@ export function Overlay({ monitorId }: { monitorId: number }) {
       const show =
         annoToolRef.current && annoToolRef.current !== 'text' && selRef.current && inside(selRef.current, x, y);
       const size = show ? Math.max(WIDTH_PRESETS[annoWidthRef.current] + 3, 8) : 0;
-      ring.style.display = size ? 'block' : 'none';
-      if (size) {
-        ring.style.width = `${size}px`;
-        ring.style.height = `${size}px`;
+      if (size === 0) {
+        if (ringSizeRef.current !== 0) {
+          ringSizeRef.current = 0;
+          ring.style.display = 'none';
+        }
+      } else {
+        if (ringSizeRef.current !== size) {
+          ringSizeRef.current = size;
+          ring.style.display = 'block';
+          ring.style.width = `${size}px`;
+          ring.style.height = `${size}px`;
+        }
         ring.style.transform = `translate(${x - size / 2}px, ${y - size / 2}px)`;
       }
     }
@@ -541,7 +670,18 @@ export function Overlay({ monitorId }: { monitorId: number }) {
     }
     hideHover();
     drag.moved = drag.moved || Math.abs(x - drag.startX) + Math.abs(y - drag.startY) > 2;
-    setSelection(applyDrag(drag, x, y, p.width, p.height));
+    pendingDragRef.current = { x, y };
+    if (!dragRafRef.current) {
+      dragRafRef.current = requestAnimationFrame(() => {
+        dragRafRef.current = 0;
+        const pt = pendingDragRef.current;
+        const activeDrag = dragRef.current;
+        const activePayload = payloadRef.current;
+        if (!pt || !activeDrag || !activePayload) return;
+        pendingDragRef.current = null;
+        setSelection(applyDrag(activeDrag, pt.x, pt.y, activePayload.width, activePayload.height));
+      });
+    }
   };
 
   const commit = (p: StartPayload, sel: Rect) => {
@@ -571,7 +711,9 @@ export function Overlay({ monitorId }: { monitorId: number }) {
     }
     const drag = dragRef.current;
     if (!p || !drag) return;
+    cancelPendingDrag();
     dragRef.current = null;
+    syncDragClass(null);
     const { x, y } = localPoint(e);
     const sel = applyDrag(drag, x, y, p.width, p.height);
     // Announce the final rectangle to other screens.
@@ -650,20 +792,23 @@ export function Overlay({ monitorId }: { monitorId: number }) {
     }
   };
 
+  // Re-measure and reposition the toolbar when toggling the annotation palette.
+  useLayoutEffect(() => {
+    toolbarSizeRef.current = null;
+    if (phaseRef.current === 'toolbar' && selRef.current) {
+      paint(selRef.current);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [annoTool]);
+
   useEffect(() => {
     const handler = (e: KeyboardEvent) => keyRef.current(e);
     window.addEventListener('keydown', handler);
-    // Heartbeat: proves the page's script engine is alive. Rust watches for a
-    // fresh beat after presenting a session; a page that never beats is dead
-    // and gets recreated.
-    const beat = () => void call('page_heartbeat', { label: `overlay-${monitorId}` }).catch(() => {});
-    beat();
-    const timer = setInterval(beat, 1500);
     return () => {
+      cancelPendingDrag();
       window.removeEventListener('keydown', handler);
-      clearInterval(timer);
     };
-  }, [monitorId]);
+  }, []);
 
   useEffect(() => {
     let disposed = false;
@@ -732,7 +877,8 @@ export function Overlay({ monitorId }: { monitorId: number }) {
 
   return (
     <div
-      className="overlay"
+      ref={overlayRef}
+      className="overlay selecting"
       style={{ cursor }}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
@@ -741,6 +887,10 @@ export function Overlay({ monitorId }: { monitorId: number }) {
       onDoubleClick={onDoubleClick}
       onContextMenu={(e) => e.preventDefault()}
     >
+      <div ref={dimTopRef} className="dim" style={{ display: 'none' }} aria-hidden="true" />
+      <div ref={dimBottomRef} className="dim" style={{ display: 'none' }} aria-hidden="true" />
+      <div ref={dimLeftRef} className="dim" style={{ display: 'none' }} aria-hidden="true" />
+      <div ref={dimRightRef} className="dim" style={{ display: 'none' }} aria-hidden="true" />
       <div ref={hoverRef} className="hover" style={{ display: 'none' }} />
       <div ref={brushRingRef} className="brush-ring" style={{ display: 'none' }} />
       {/* 标注工具激活时，选区内的光标跟手绘工具走（.sel 的 cursor:move 是给拖框用的） */}
