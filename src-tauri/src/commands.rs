@@ -4,6 +4,8 @@
 //! pasteboard want to be touched. Anything slow (OCR, PNG encoding, network)
 //! lives in an `async` command or is moved to a blocking thread.
 
+use std::sync::Arc;
+
 use base64::Engine as _;
 use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::CGImage;
@@ -17,8 +19,10 @@ use crate::capture::{self, Frame, IRect};
 use crate::clipboard;
 use crate::clog;
 use crate::geo::Rect;
+use crate::mem::PixelBuf;
 use crate::ocr;
 use crate::overlay::{self, Mode};
+use crate::pin;
 use crate::proxy;
 use crate::scroll;
 use crate::settings;
@@ -120,7 +124,7 @@ pub fn copy_region(window: WebviewWindow, app: AppHandle, rect: Rect, annotation
     let (_, frame, px, _) = selected_frame(&app, window.label(), &rect)?;
     let scale = frame.scale();
     let image = match annotated_crop(&frame, &px, annotation.as_deref())? {
-        Some(rgba) => capture::rgba_to_image(&rgba, px.w as u32, px.h as u32).ok_or("合成标注失败")?,
+        Some(rgba) => capture::rgba_buf_to_image(Arc::new(rgba), px.w as u32, px.h as u32).ok_or("合成标注失败")?,
         None => frame.crop_image(&px).ok_or("裁剪截图失败")?,
     };
     // Clipboard first: if it fails the overlay stays up and the user can retry.
@@ -135,7 +139,7 @@ pub fn copy_region(window: WebviewWindow, app: AppHandle, rect: Rect, annotation
 /// The selection's pixels with the web annotations composited in, or `None`
 /// when the selection is clean. The layer comes from the overlay page as a
 /// base64 PNG sized exactly like the crop; anything else is a bug to report.
-fn annotated_crop(frame: &Frame, px: &IRect, annotation: Option<&str>) -> Result<Option<Vec<u8>>, String> {
+fn annotated_crop(frame: &Frame, px: &IRect, annotation: Option<&str>) -> Result<Option<PixelBuf>, String> {
     let Some(encoded) = annotation else { return Ok(None) };
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(encoded)
@@ -194,6 +198,25 @@ pub(crate) fn spawn_save_dialog(app: &AppHandle, png: Vec<u8>, default_name: Str
     });
 }
 
+/// Pin the selection (with any annotations composited in) as a floating window
+/// right where the selection sat on screen.
+#[tauri::command]
+pub fn pin_region(window: WebviewWindow, app: AppHandle, rect: Rect, annotation: Option<String>) -> Result<Value, String> {
+    clog!("pin {rect:?}{}", if annotation.is_some() { " (annotated)" } else { "" });
+    let (_, frame, px, _) = selected_frame(&app, window.label(), &rect)?;
+    let global = overlay::desktop_rect(&app, window.label(), &rect).ok_or("截图会话已结束，请重新截图")?;
+    let scale = frame.scale();
+    let rgba = match annotated_crop(&frame, &px, annotation.as_deref())? {
+        Some(annotated) => annotated,
+        None => frame.crop_rgba(&px),
+    };
+    let (w, h) = (px.w as u32, px.h as u32);
+    let target = Rect::new(global.x, global.y, px.w as f64 / scale, px.h as f64 / scale);
+    let _previous = overlay::end_session(&app);
+    let info = pin::create_pin(&app, rgba, w, h, scale, target, 1.0)?;
+    Ok(json!({ "ok": true, "label": info.label, "width": w, "height": h }))
+}
+
 /// The selection's pixels as a PNG data URL, for the mosaic tool: it needs the
 /// real pixels under the selection to pixelate them.
 #[tauri::command]
@@ -243,6 +266,109 @@ async fn recognize_pass(
     .map_err(|e| e.to_string())?
 }
 
+const HUNG_MSG: &str = "文字识别超时：系统的识别服务暂时没有响应，快速识别也失败了（macOS 升级后的偶发问题）。请按 Esc 关闭后稍等一分钟再试；反复出现时重启电脑可恢复。";
+const SLOW_AFTER: std::time::Duration = std::time::Duration::from_secs(20);
+const HANG_AFTER: std::time::Duration = std::time::Duration::from_secs(40);
+const FAST_AFTER: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Run staged Vision OCR (accurate -> slow notice at 20 s -> fast fallback at
+/// 40 s, or straight to fast during cooldown after a hang).
+async fn run_ocr_staged(
+    image: CFRetained<CGImage>,
+    langs: Vec<String>,
+    on_slow: impl FnOnce() + Send,
+) -> Result<(Vec<ocr::OcrLine>, u128, bool), String> {
+    if ocr::cooling_down() {
+        clog!("ocr: system pipeline recently hung; recognizing at the fast level");
+        let pass = recognize_pass(image, langs, ocr::Level::Fast);
+        match tokio::time::timeout(FAST_AFTER, pass).await {
+            Ok(joined) => joined.map(|(lines, elapsed)| (lines, elapsed, true)),
+            Err(_) => {
+                ocr::mark_hang();
+                Err(HUNG_MSG.to_string())
+            }
+        }
+    } else {
+        let mut pass = Box::pin(recognize_pass(image.clone(), langs.clone(), ocr::Level::Accurate));
+        match tokio::time::timeout(SLOW_AFTER, pass.as_mut()).await {
+            Ok(joined) => joined.map(|(lines, elapsed)| (lines, elapsed, false)),
+            Err(_) => {
+                clog!("ocr: accurate pass slower than 20 s; system pipeline degraded");
+                on_slow();
+                match tokio::time::timeout(HANG_AFTER - SLOW_AFTER, pass.as_mut()).await {
+                    Ok(joined) => joined.map(|(lines, elapsed)| (lines, elapsed, false)),
+                    Err(_) => {
+                        ocr::mark_hang();
+                        clog!("ocr: accurate pass hung past 40 s; retrying at the fast level");
+                        let fast = recognize_pass(image, langs, ocr::Level::Fast);
+                        match tokio::time::timeout(FAST_AFTER, fast).await {
+                            Ok(joined) => joined.map(|(lines, elapsed)| (lines, elapsed, true)),
+                            Err(_) => {
+                                ocr::mark_hang();
+                                Err(HUNG_MSG.to_string())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn prepare_preview(pixels: &[u8], width: u32, height: u32) -> Result<Prepared, String> {
+    // Preview is capped at ~1200 px on its long side to keep the data URL small.
+    let factor = (width.max(height) + 1199) / 1200;
+    let (pw, ph, preview) = capture::downscale_rgba(pixels, width, height, factor);
+    let png = capture::encode_png(&preview, pw, ph, 1.0)?;
+    Ok(Prepared {
+        width,
+        height,
+        image_url: format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(png)
+        ),
+    })
+}
+
+fn result_payload(mode: &str, prep: Prepared, lines: Vec<ocr::OcrLine>, elapsed: u128, degraded: bool) -> Value {
+    let text = ocr::lines_to_text(&lines);
+    let mut payload = json!({
+        "mode": mode,
+        "image": prep.image_url,
+        "text": text,
+        "lines": lines,
+        "elapsedMs": elapsed,
+        "width": prep.width,
+        "height": prep.height,
+    });
+    if degraded {
+        payload["degraded"] = json!(true);
+        clog!("ocr: result served by the fast fallback");
+    }
+    payload
+}
+
+/// Run Vision OCR on an RGBA8 image (used by pinned windows) and open the
+/// result window anchored near `anchor`.
+pub(crate) async fn ocr_rgba_and_show(
+    app: &AppHandle,
+    rgba: Arc<PixelBuf>,
+    width: u32,
+    height: u32,
+    mode: &str,
+    anchor: Option<(u32, Rect)>,
+    on_slow: impl FnOnce() + Send,
+) -> Result<(), String> {
+    let langs = lock(&app.state::<AppState>().settings).ocr_languages.clone();
+    let image = capture::rgba_buf_to_image_alpha(rgba.clone(), width, height).ok_or("无法构建识别图像")?;
+    let prep_task = tauri::async_runtime::spawn_blocking(move || prepare_preview(&rgba, width, height));
+    let (lines, elapsed, degraded) = run_ocr_staged(image, langs, on_slow).await?;
+    let prep = prep_task.await.map_err(|e| e.to_string())??;
+    let payload = result_payload(mode, prep, lines, elapsed, degraded);
+    overlay::show_result(app, payload, anchor);
+    Ok(())
+}
+
 /// Recognize the selection and show it in the result window. `action` decides
 /// whether the result window also offers a translation right away.
 #[tauri::command]
@@ -262,101 +388,23 @@ pub async fn ocr_region(
     clog!("ocr region {rect:?} (action {action}, session {session_id})");
     let image = frame.crop_image(&px).ok_or("裁剪截图失败")?;
 
-    // The overlay stays up (with the busy spinner) until recognition succeeds;
-    // on failure the user can press Esc or redraw the selection.
-    //
-    // The system Vision pipeline can hang for tens of seconds — or forever:
-    // its accurate level waits on the ANE compiler service, which wedges after
-    // an OS update (seen on this very machine). `performRequests` cannot be
-    // cancelled, so a hung worker thread is abandoned, and `ocr::mark_hang`
-    // keeps later requests off that path. The wait is staged: at 20 s the user
-    // learns recognition is slow, at 40 s the accurate pass is declared hung
-    // and the fast level — which never touches the ANE — takes over.
     // Run preview preparation (annotation composite + downscale + PNG encode)
     // in parallel with Vision OCR so preview encoding time is hidden behind
     // recognition latency.
     let prep_task = tauri::async_runtime::spawn_blocking(move || -> Result<Prepared, String> {
-        // Recognition reads the clean pixels (annotations would confuse it),
-        // but the preview shows what the user drew. Both live here in the
-        // blocking pool: decoding and compositing a large layer means tens of
-        // megabytes of pixel work, too heavy for a tokio worker.
         let annotated = annotated_crop(&frame, &px, annotation.as_deref())?;
-        // Preview is capped at ~1200 px on its long side to keep the data URL small.
         let pixels = annotated.unwrap_or_else(|| frame.crop_rgba(&px));
-        let factor = (px.w.max(px.h) as u32 + 1199) / 1200;
-        let (pw, ph, preview) = capture::downscale_rgba(&pixels, px.w as u32, px.h as u32, factor);
-        let png = capture::encode_png(&preview, pw, ph, 1.0)?;
-        Ok(Prepared {
-            width: px.w as u32,
-            height: px.h as u32,
-            image_url: format!(
-                "data:image/png;base64,{}",
-                base64::engine::general_purpose::STANDARD.encode(png)
-            ),
-        })
+        prepare_preview(&pixels, px.w as u32, px.h as u32)
     });
 
-    const HUNG_MSG: &str = "文字识别超时：系统的识别服务暂时没有响应，快速识别也失败了（macOS 升级后的偶发问题）。请按 Esc 关闭后稍等一分钟再试；反复出现时重启电脑可恢复。";
-    const SLOW_AFTER: std::time::Duration = std::time::Duration::from_secs(20);
-    const HANG_AFTER: std::time::Duration = std::time::Duration::from_secs(40);
-    const FAST_AFTER: std::time::Duration = std::time::Duration::from_secs(15);
-
-    // After a recent hang the accurate pass would just hang again; recognize
-    // at the fast level right away (slightly lower accuracy, instantly back).
-    let outcome: Result<(Vec<ocr::OcrLine>, u128, bool), String> = if ocr::cooling_down() {
-        clog!("ocr_region: system pipeline recently hung; recognizing at the fast level");
-        let pass = recognize_pass(image, langs, ocr::Level::Fast);
-        match tokio::time::timeout(FAST_AFTER, pass).await {
-            Ok(joined) => joined.map(|(lines, elapsed)| (lines, elapsed, true)),
-            Err(_) => {
-                ocr::mark_hang();
-                Err(HUNG_MSG.to_string())
-            }
-        }
-    } else {
-        // The accurate pass consumes these; the fallback needs its own copies
-        // (a `CFRetained` clone is just a retain, and the language list is tiny).
-        let mut pass = Box::pin(recognize_pass(image.clone(), langs.clone(), ocr::Level::Accurate));
-        match tokio::time::timeout(SLOW_AFTER, pass.as_mut()).await {
-            Ok(joined) => joined.map(|(lines, elapsed)| (lines, elapsed, false)),
-            Err(_) => {
-                clog!("ocr_region: accurate pass slower than 20 s; system pipeline degraded");
-                let _ = app.emit_to(window.label(), "ocr-slow", ());
-                match tokio::time::timeout(HANG_AFTER - SLOW_AFTER, pass.as_mut()).await {
-                    Ok(joined) => joined.map(|(lines, elapsed)| (lines, elapsed, false)),
-                    Err(_) => {
-                        ocr::mark_hang();
-                        clog!("ocr_region: accurate pass hung past 40 s; retrying at the fast level");
-                        let fast = recognize_pass(image, langs, ocr::Level::Fast);
-                        match tokio::time::timeout(FAST_AFTER, fast).await {
-                            Ok(joined) => joined.map(|(lines, elapsed)| (lines, elapsed, true)),
-                            Err(_) => {
-                                ocr::mark_hang();
-                                Err(HUNG_MSG.to_string())
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    };
-
-    let (lines, elapsed, degraded) = outcome?;
+    let slow_app = app.clone();
+    let slow_label = window.label().to_string();
+    let (lines, elapsed, degraded) = run_ocr_staged(image, langs, move || {
+        let _ = slow_app.emit_to(&slow_label, "ocr-slow", ());
+    })
+    .await?;
     let prep = prep_task.await.map_err(|e| e.to_string())??;
-    let text = ocr::lines_to_text(&lines);
-    let mut payload = json!({
-        "mode": mode,
-        "image": prep.image_url,
-        "text": text,
-        "lines": lines,
-        "elapsedMs": elapsed,
-        "width": prep.width,
-        "height": prep.height,
-    });
-    if degraded {
-        payload["degraded"] = json!(true);
-        clog!("ocr_region: result served by the fast fallback");
-    }
+    let payload = result_payload(mode, prep, lines, elapsed, degraded);
     if overlay::session_id(&app) != Some(session_id) {
         // The user pressed Esc while recognition was running: don't pop a
         // result window on top of what they went back to.
@@ -507,7 +555,12 @@ fn validate_hotkey(combo: &str) -> Result<(), String> {
 #[tauri::command]
 pub fn save_settings(app: AppHandle, state: State<'_, AppState>, settings: settings::Settings) -> Result<(), String> {
     settings.proxy.validate()?;
-    let combos = [&settings.hotkeys.shot, &settings.hotkeys.ocr, &settings.hotkeys.translate];
+    let combos = [
+        &settings.hotkeys.shot,
+        &settings.hotkeys.ocr,
+        &settings.hotkeys.translate,
+        &settings.hotkeys.pin,
+    ];
     for combo in combos.iter().filter(|c| !c.trim().is_empty()) {
         validate_hotkey(combo)?;
     }
@@ -517,10 +570,10 @@ pub fn save_settings(app: AppHandle, state: State<'_, AppState>, settings: setti
         serde_json::to_string(&settings.proxy).unwrap_or_default(),
         settings.translator.name()
     );
-    let (a, b, c) = (combos[0].trim(), combos[1].trim(), combos[2].trim());
-    let duplicated = (!a.is_empty() && (a == b || a == c)) || (!b.is_empty() && b == c);
+    let trimmed: Vec<&str> = combos.iter().map(|c| c.trim()).filter(|c| !c.is_empty()).collect();
+    let duplicated = trimmed.iter().enumerate().any(|(i, a)| trimmed[i + 1..].contains(a));
     if duplicated {
-        return Err("三个功能不能使用相同的快捷键".to_string());
+        return Err("各功能不能使用相同的快捷键".to_string());
     }
     settings::save_to_disk(&app, &settings)?;
     *lock(&state.settings) = settings;
@@ -623,11 +676,36 @@ pub fn scroll_capture_copy(app: AppHandle) -> Result<Value, String> {
     Ok(json!({ "ok": true, "width": width, "height": height }))
 }
 
+/// Finish and pin the stitched image onto the desktop.
+#[tauri::command]
+pub fn scroll_capture_pin(app: AppHandle) -> Result<Value, String> {
+    scroll::pin(&app)?;
+    Ok(json!({ "ok": true }))
+}
+
 /// Stop and discard.
 #[tauri::command]
 pub fn scroll_capture_cancel(app: AppHandle, reason: Option<String>) {
     clog!("scroll capture cancel ({})", reason.as_deref().unwrap_or("unspecified"));
     scroll::cancel(&app);
+}
+
+/// Native macOS drag for the scroll control panel header.
+#[tauri::command]
+pub fn scroll_panel_start_drag(window: WebviewWindow) {
+    scroll::start_panel_drag(&window);
+}
+
+// ---------------------------------------------------------------------- pins
+
+#[tauri::command]
+pub fn pin_clipboard(app: AppHandle) {
+    pin::pin_clipboard(&app);
+}
+
+#[tauri::command]
+pub fn pin_close_all(app: AppHandle) {
+    pin::close_all(&app);
 }
 
 /// Frontend errors land in the same log file as backend ones.

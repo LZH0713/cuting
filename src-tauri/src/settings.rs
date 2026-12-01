@@ -14,11 +14,17 @@ pub struct Hotkeys {
     pub shot: String,
     pub ocr: String,
     pub translate: String,
+    pub pin: String,
 }
 
 impl Default for Hotkeys {
     fn default() -> Self {
-        Self { shot: "Alt+A".into(), ocr: "Alt+Shift+A".into(), translate: "Alt+Shift+T".into() }
+        Self {
+            shot: "Alt+A".into(),
+            ocr: "Alt+Shift+A".into(),
+            translate: "Alt+Shift+T".into(),
+            pin: "Alt+Shift+P".into(),
+        }
     }
 }
 
@@ -95,6 +101,7 @@ mod tests {
         let s: Settings = serde_json::from_str(r#"{"hotkeys":{"shot":"F1"}}"#).unwrap();
         assert_eq!(s.hotkeys.shot, "F1");
         assert_eq!(s.hotkeys.ocr, "Alt+Shift+A");
+        assert_eq!(s.hotkeys.pin, "Alt+Shift+P");
         assert_eq!(s.target_lang, "zh-CN");
         assert_eq!(s.ocr_languages, vec!["zh-Hans", "en-US"]);
         // Unknown keys from a newer version are ignored rather than rejected.

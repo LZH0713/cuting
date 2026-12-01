@@ -5,8 +5,10 @@ mod capture;
 mod clipboard;
 mod commands;
 mod geo;
+mod mem;
 mod ocr;
 mod overlay;
+mod pin;
 mod proxy;
 mod scroll;
 mod selftest;
@@ -26,6 +28,8 @@ pub struct AppState {
     pub session: Mutex<Option<overlay::Session>>,
     /// The running long-screenshot job, if any.
     pub scroll: Mutex<Option<std::sync::Arc<scroll::Job>>>,
+    /// Open floating pinned-image windows.
+    pub pins: Mutex<pin::Store>,
     /// Result waiting for the result window to pick it up.
     pub pending_result: Mutex<Option<serde_json::Value>>,
     /// The overlay page is in its select phase; the native magnifier follows
@@ -62,13 +66,18 @@ pub fn run() {
             commands::cancel_capture,
             commands::copy_region,
             commands::save_region,
+            commands::pin_region,
             commands::region_pixels,
             commands::ocr_region,
             commands::scroll_capture_start,
             commands::scroll_state,
             commands::scroll_capture_save,
             commands::scroll_capture_copy,
+            commands::scroll_capture_pin,
             commands::scroll_capture_cancel,
+            commands::scroll_panel_start_drag,
+            commands::pin_clipboard,
+            commands::pin_close_all,
             commands::translate_text,
             commands::test_network,
             commands::detect_local_proxies,
@@ -101,12 +110,13 @@ pub fn run() {
             // Which services and hotkeys are in effect, without any secrets:
             // the first thing to look at when something "doesn't work".
             clog!(
-                "settings loaded: translator {}, proxy {}, hotkeys {:?} / {:?} / {:?}",
+                "settings loaded: translator {}, proxy {}, hotkeys {:?} / {:?} / {:?} / {:?}",
                 settings.translator.name(),
                 serde_json::to_string(&settings.proxy).unwrap_or_default(),
                 settings.hotkeys.shot,
                 settings.hotkeys.ocr,
-                settings.hotkeys.translate
+                settings.hotkeys.translate,
+                settings.hotkeys.pin
             );
             // The first accurate request per process pays a model load that can
             // stall for tens of seconds on a machine with a wedged ANE pipeline;
@@ -117,6 +127,7 @@ pub fn run() {
                 settings: Mutex::new(settings),
                 session: Mutex::new(None),
                 scroll: Mutex::new(None),
+                pins: Mutex::new(pin::Store::default()),
                 pending_result: Mutex::new(None),
                 magnifier_on: AtomicBool::new(false),
                 selftest,

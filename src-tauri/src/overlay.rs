@@ -126,7 +126,7 @@ pub(crate) fn to_ns_rect(rect: &Rect) -> objc2_core_foundation::CGRect {
 }
 
 /// Mouse position in global CoreGraphics coordinates.
-fn mouse_cg() -> (f64, f64) {
+pub(crate) fn mouse_cg() -> (f64, f64) {
     let p = NSEvent::mouseLocation();
     let main = CGDisplayBounds(CGMainDisplayID());
     (p.x, main.origin.y + main.size.height - p.y)
@@ -265,23 +265,34 @@ pub fn start(app: &AppHandle, mode: Mode) {
     on_main(app, move || start_on_main(&handle, mode));
 }
 
-/// True if any window owned by this app (any visible Tauri webview window or
-/// open alert/save panel) is currently on screen and therefore needs
-/// ScreenCaptureKit exclusion. Checking our own windows explicitly avoids
-/// false positives from macOS internal helper windows (like `NSStatusBarWindow`
-/// or `TUINSWindow`) that would otherwise bypass the capture filter cache.
-fn has_visible_own_window(app: &AppHandle, mtm: MainThreadMarker) -> bool {
-    if app.webview_windows().values().any(|w| ns_window(w).is_some_and(|ns| ns.isVisible())) {
-        return true;
+/// Window IDs of our own visible transient/UI windows that must be excluded
+/// from ScreenCaptureKit shots (overlays, result, settings, scroll windows,
+/// and open alerts/panels). Pinned images (`pin-*`) are intentionally NOT
+/// excluded so they stay visible in screenshots and never bust the capture
+/// filter cache when idle.
+fn own_windows_to_exclude(app: &AppHandle, mtm: MainThreadMarker) -> Vec<u32> {
+    let mut ids = Vec::new();
+    for w in app.webview_windows().values() {
+        if let Some(ns) = ns_window(w) {
+            if ns.isVisible() {
+                ids.push(ns.windowNumber() as u32);
+            }
+        }
     }
     let application = NSApplication::sharedApplication(mtm);
-    application.windows().iter().any(|w| {
+    for w in application.windows().iter() {
         if !w.isVisible() {
-            return false;
+            continue;
         }
         let class = w.class().name().to_string_lossy();
-        class.contains("Alert") || class.contains("SavePanel") || class.contains("OpenPanel")
-    })
+        if class.contains("Alert") || class.contains("SavePanel") || class.contains("OpenPanel") {
+            let num = w.windowNumber() as u32;
+            if !ids.contains(&num) {
+                ids.push(num);
+            }
+        }
+    }
+    ids
 }
 
 fn start_on_main(app: &AppHandle, mode: Mode) {
@@ -309,12 +320,12 @@ fn start_on_main(app: &AppHandle, mode: Mode) {
         return;
     }
     let previous_app_pid = frontmost_app_pid();
-    let exclude_own = MainThreadMarker::new().map_or(true, |mtm| has_visible_own_window(app, mtm));
+    let exclude_ids = MainThreadMarker::new().map_or_else(Vec::new, |mtm| own_windows_to_exclude(app, mtm));
     let own_pid = std::process::id() as i32;
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
         let captured =
-            tauri::async_runtime::spawn_blocking(move || capture::capture_all(&monitors, own_pid, exclude_own)).await;
+            tauri::async_runtime::spawn_blocking(move || capture::capture_all(&monitors, own_pid, &exclude_ids)).await;
         let result = captured.unwrap_or_else(|e| Err(format!("抓屏任务异常：{e}")));
         let handle2 = handle.clone();
         let _ = handle.run_on_main_thread(move || finish_start(&handle2, mode, result, previous_app_pid));
@@ -702,7 +713,7 @@ pub(crate) fn alert(app: &AppHandle, title: &str, message: String) {
     app.dialog().message(message).title(title).kind(MessageDialogKind::Error).show(|_| {});
 }
 
-/// Bind the three hotkeys from the current settings, replacing old bindings.
+/// Bind the global hotkeys from the current settings, replacing old bindings.
 /// One shortcut that is taken must not take the others down with it: every
 /// binding is attempted, and the failures are reported together.
 pub fn register_hotkeys(app: &AppHandle) -> Result<(), String> {
@@ -728,6 +739,20 @@ pub fn register_hotkeys(app: &AppHandle) -> Result<(), String> {
             .map_err(|e| e.to_string());
         if let Err(e) = registered {
             failures.push(format!("{}「{combo}」：{e}", mode.label()));
+        }
+    }
+    let pin_combo = settings.hotkeys.pin;
+    if !pin_combo.trim().is_empty() {
+        let registered = app
+            .global_shortcut()
+            .on_shortcut(pin_combo.as_str(), move |app, _shortcut, event| {
+                if event.state() == ShortcutState::Pressed {
+                    crate::pin::pin_clipboard(app);
+                }
+            })
+            .map_err(|e| e.to_string());
+        if let Err(e) = registered {
+            failures.push(format!("剪贴板贴图「{pin_combo}」：{e}"));
         }
     }
     if failures.is_empty() {

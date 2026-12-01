@@ -54,16 +54,20 @@ pub fn run(app: AppHandle) {
         // `CUTING_SELFTEST_SCOPE=settings` runs the settings checks only, in a
         // hidden window: nothing appears on screen. `…=scroll` drives a real
         // long-screenshot session against an auto-scrolling window of our own.
+        // `…=pin` exercises pinning from overlay & clipboard plus every pin
+        // window operation (zoom, opacity, rotate, flip, fold, passthrough).
         let scope = std::env::var("CUTING_SELFTEST_SCOPE").unwrap_or_default();
         let summary = match scope.as_str() {
             "settings" => drive_settings(&app, &out),
             "scroll" => drive_scroll(&app),
+            "pin" => drive_pin(&app),
             _ => drive(&app, &out),
         };
         let _ = std::fs::write(out.join("summary.json"), serde_json::to_string_pretty(&summary).unwrap_or_default());
         clog!("selftest finished: {}", summary["verdict"]);
         let quit = app.clone();
         let _ = app.run_on_main_thread(move || {
+            crate::pin::close_all(&quit);
             overlay::cancel(&quit);
             quit.exit(0);
         });
@@ -252,7 +256,7 @@ fn composite_preview(frame: &Frame, page_png: &[u8], out: &Path, name: &str) -> 
     if (pw, ph) != (w, h) {
         return Err(format!("page snapshot is {pw}x{ph} but the frame is {w}x{h}"));
     }
-    let mut out_pixels = frame.rgba.as_ref().clone();
+    let mut out_pixels = frame.rgba.as_slice().to_vec();
     for (o, s) in out_pixels.chunks_exact_mut(4).zip(page.chunks_exact(4)) {
         let a = u32::from(s[3]);
         for c in 0..3 {
@@ -506,10 +510,10 @@ fn drive(app: &AppHandle, out: &Path) -> Value {
         json!({ "expected": { "x": 400, "y": 380, "w": 700, "h": 320 } }),
     );
     let buttons = page.as_ref().ok().and_then(|p| p["buttons"].as_array()).cloned().unwrap_or_default();
-    let toolbar_ok = page.as_ref().is_ok_and(|p| p["toolbar"]["display"].as_str() == Some("flex")) && buttons.len() == 8;
+    let toolbar_ok = page.as_ref().is_ok_and(|p| p["toolbar"]["display"].as_str() == Some("flex")) && buttons.len() == 9;
     let toolbar = page.as_ref().map(|p| p["toolbar"].clone()).unwrap_or(Value::Null);
     rec.step(
-        "toolbar shows eight buttons",
+        "toolbar shows nine buttons",
         page.clone().and_then(|p| if toolbar_ok { Ok(p["buttons"].clone()) } else { Err(format!("toolbar is {toolbar}")) }),
         toolbar,
     );
@@ -551,7 +555,7 @@ fn drive(app: &AppHandle, out: &Path) -> Value {
             if (width, height) != (1400, 640) {
                 problems.push(format!("image is {width}x{height} px, expected 1400x640"));
             }
-            if pixels != expected_pixels {
+            if pixels != expected_pixels.as_slice() {
                 problems.push("pixels differ from the selected region".into());
             }
             let _ = std::fs::write(out.join("clipboard.png"), capture::encode_png(&pixels, width, height, 1.0).unwrap_or_default());
@@ -754,7 +758,7 @@ const NETWORK_CHECKS: &str = r#"(async () => {
   const system = await invoke('test_network', { proxy: { mode: 'system' } });
   const malformed = await invoke('test_network', { proxy: { mode: 'manual', url: 'nonsense' } }).then(() => 'accepted', (e) => String(e));
   const bare = await invoke('save_settings', {
-    settings: { hotkeys: { shot: 'Alt+KeyA', ocr: '', translate: '' }, ocrLanguages: [], targetLang: 'zh-CN', translator: { provider: 'google' }, saveDir: null, proxy: { mode: 'manual', url: '127.0.0.1:7897' } },
+    settings: { hotkeys: { shot: 'Alt+KeyA', ocr: '', translate: '', pin: '' }, ocrLanguages: [], targetLang: 'zh-CN', translator: { provider: 'google' }, saveDir: null, proxy: { mode: 'manual', url: '127.0.0.1:7897' } },
   }).then(() => 'accepted', (e) => String(e));
   return JSON.stringify({ ports, dead, system, malformed, bare });
 })()"#;
@@ -796,9 +800,9 @@ fn drive_scroll(app: &AppHandle) -> Value {
     //    plays them back, so the stitch + finish pipeline is still exercised
     //    end-to-end, deterministically and without any permission.
     let own_pid = std::process::id() as i32;
-    // exclude_own = false: the driver window parked below IS an own window,
+    // exclude_ids = empty: the driver window parked below IS an own window,
     // and its content is the pixels under test.
-    let real = capture::capture_all(&monitors, own_pid, false);
+    let real = capture::capture_all(&monitors, own_pid, &[]);
     let mut test_frames: Option<Arc<Vec<(usize, usize, Vec<u8>)>>> = None;
     let frames = match real {
         Ok(frames) if !frames.is_empty() => {
@@ -806,7 +810,7 @@ fn drive_scroll(app: &AppHandle) -> Value {
             //    the frozen first frame already shows the page's top.
             let _driver = on_main(app, move |app| crate::scroll::ensure_driver_window(app, &global));
             pause(1500); // page load + first paint
-            match capture::capture_all(&monitors, own_pid, false) {
+            match capture::capture_all(&monitors, own_pid, &[]) {
                 Ok(frames2) if !frames2.is_empty() => frames2,
                 _ => frames,
             }
@@ -973,7 +977,7 @@ fn drive_settings(app: &AppHandle, _out: &Path) -> Value {
 
     // The recorder, once per hotkey, with combos that nothing else is likely
     // to hold (they get registered for real when the settings are saved).
-    let codes = ["KeyK", "KeyL", "KeyJ"];
+    let codes = ["KeyK", "KeyL", "KeyJ", "KeyP"];
     for (index, code) in codes.iter().enumerate() {
         let recorded = ask_page(app, &label, &record_hotkey_script(index, code));
         let shown = recorded.as_ref().map(|r| r["hotkeys"][index].clone()).unwrap_or(Value::Null);
@@ -1048,7 +1052,7 @@ fn drive_settings(app: &AppHandle, _out: &Path) -> Value {
             let on_disk: Value = serde_json::from_str(&std::fs::read_to_string(&saved).unwrap_or_default())
                 .map_err(|e| format!("settings.json on disk is not valid JSON: {e}"))?;
             let expected = json!({
-                "hotkeys": { "shot": "Ctrl+Cmd+KeyK", "ocr": "Ctrl+Cmd+KeyL", "translate": "Ctrl+Cmd+KeyJ" },
+                "hotkeys": { "shot": "Ctrl+Cmd+KeyK", "ocr": "Ctrl+Cmd+KeyL", "translate": "Ctrl+Cmd+KeyJ", "pin": "Ctrl+Cmd+KeyP" },
                 "proxy": { "mode": "manual", "url": "http://127.0.0.1:7897" },
             });
             if p["statusOk"] == true && on_disk["hotkeys"] == expected["hotkeys"] && on_disk["proxy"] == expected["proxy"] {
@@ -1059,5 +1063,226 @@ fn drive_settings(app: &AppHandle, _out: &Path) -> Value {
         }),
         saved_page.clone().unwrap_or(Value::Null),
     );
+    rec.finish(started)
+}
+
+// ------------------------------------------------------------------ pin window
+
+/// End-to-end check for pure native floating pinned images
+/// (`CUTING_SELFTEST_SCOPE=pin`): pins a region from the synthetic overlay,
+/// verifies pure AppKit `CutingPinWindow` (no webview), zoom, opacity,
+/// rotation, horizontal flip, shadow, fold/unfold, click-through + unlock,
+/// copy to clipboard, pin from clipboard, hide/show all, and close.
+fn drive_pin(app: &AppHandle) -> Value {
+    let mut rec = Recorder::default();
+    let started = crate::util::now_ms();
+    pause(600);
+
+    let monitors = capture::active_displays();
+    let (main_rect, scale, from_overlay) = if let Some(main) = monitors.iter().find(|m| m.is_main).or_else(|| monitors.first()).cloned() {
+        let main_id = main.id;
+        let overlay_label = format!("overlay-{main_id}");
+        let frames: Vec<Frame> = monitors.iter().map(|m| synthetic_frame(m, None)).collect();
+        let presented = on_main(app, move |app| {
+            overlay::present_for_test(app, Mode::Shot, frames);
+        });
+        rec.step("present overlay", presented.map(|_| json!(null)), Value::Null);
+        pause(1400);
+
+        // Drag a 200x120 selection inside the marker block and click the Pin button.
+        let dragged = drag(app, main_id, (300.0, 300.0), (500.0, 420.0));
+        pause(400);
+        let pinned = dragged
+            .and_then(|_| ask_page(app, &overlay_label, OVERLAY_PAGE_STATE))
+            .and_then(|page| {
+                let btn = page["buttons"]
+                    .as_array()
+                    .and_then(|arr| {
+                        arr.iter()
+                            .find(|b| b["title"].as_str().is_some_and(|t| t.contains("贴图")))
+                            .and_then(|b| b["x"].as_f64().zip(b["y"].as_f64()))
+                    })
+                    .ok_or_else(|| "no pin button on toolbar".to_string())?;
+                click(app, main_id, btn)?;
+                pause(400);
+                on_main(app, |app| {
+                    let (count, _, _) = crate::pin::summary(app);
+                    let has_webview = app.get_webview_window("pin-1").is_some();
+                    (overlay::is_active(app), count, has_webview, crate::pin::pin_report(app, "pin-1"))
+                })
+            });
+        rec.step(
+            "pin selection creates native AppKit window (zero webview)",
+            pinned.clone().and_then(|(active, count, has_webview, rep)| {
+                let (x, y, w, h) = rect(&rep["rect"]).ok_or("pin rect missing")?;
+                let ok = !active
+                    && count == 1
+                    && !has_webview
+                    && rep["native"] == true
+                    && rep["visible"] == true
+                    && rep["hasImageView"] == true
+                    && rep["barButtonCount"].as_u64() == Some(6)
+                    && close(x, main.rect.x + 300.0)
+                    && close(y, main.rect.y + 300.0)
+                    && close(w, 200.0)
+                    && close(h, 120.0);
+                if ok {
+                    Ok(rep)
+                } else {
+                    Err(format!("active={active} count={count} has_webview={has_webview} report={rep}"))
+                }
+            }),
+            pinned.as_ref().map(|(_, _, _, r)| r.clone()).unwrap_or(Value::Null),
+        );
+        (main.rect, main.scale, true)
+    } else {
+        // Displays are asleep: still exercise every native AppKit pin path
+        // directly with a 2x Retina synthetic buffer (400x240 px -> 200x120 pt).
+        let scale = 2.0;
+        let created = on_main(app, move |app| {
+            let mut buf = crate::mem::PixelBuf::zeroed(400 * 240 * 4);
+            for px in buf.chunks_exact_mut(4) {
+                px.copy_from_slice(&[MARKER[0], MARKER[1], MARKER[2], 255]);
+            }
+            let _ = crate::pin::create_pin(app, buf, 400, 240, scale, Rect::new(300.0, 300.0, 200.0, 120.0), 1.0)?;
+            let (count, _, _) = crate::pin::summary(app);
+            let has_webview = app.get_webview_window("pin-1").is_some();
+            Ok::<_, String>((count, has_webview, crate::pin::pin_report(app, "pin-1")))
+        })
+        .and_then(|r| r);
+        rec.step(
+            "direct native pin window (display asleep)",
+            created.clone().and_then(|(count, has_webview, rep)| {
+                let (_, _, w, h) = rect(&rep["rect"]).ok_or("pin rect missing")?;
+                let ok = count == 1
+                    && !has_webview
+                    && rep["native"] == true
+                    && rep["hasImageView"] == true
+                    && rep["barButtonCount"].as_u64() == Some(6)
+                    && close(w, 200.0)
+                    && close(h, 120.0);
+                if ok {
+                    Ok(rep)
+                } else {
+                    Err(format!("count={count} has_webview={has_webview} report={rep}"))
+                }
+            }),
+            created.as_ref().map(|(_, _, r)| r.clone()).unwrap_or(Value::Null),
+        );
+        (Rect::new(0.0, 0.0, 1440.0, 900.0), scale, false)
+    };
+    let _ = (main_rect, from_overlay);
+
+    // Zoom to 150% -> 300x180, opacity 0.6, shadow off, click-through on/off.
+    let styled = on_main(app, |app| {
+        let _ = crate::pin::set_zoom(app, "pin-1", 1.5, false, 0.5, 0.5);
+        let _ = crate::pin::set_opacity(app, "pin-1", 0.6, false);
+        let _ = crate::pin::toggle_shadow(app, "pin-1");
+        let _ = crate::pin::set_click_through(app, "pin-1", true);
+        let r1 = crate::pin::pin_report(app, "pin-1");
+        crate::pin::unlock_all_click_through(app);
+        let r2 = crate::pin::pin_report(app, "pin-1");
+        (r1, r2)
+    });
+    rec.step(
+        "zoom, opacity, shadow and click-through unlock",
+        styled.clone().and_then(|(r1, r2)| {
+            let (_, _, w, h) = rect(&r1["rect"]).ok_or("pin rect missing")?;
+            let ok = close(w, 300.0)
+                && close(h, 180.0)
+                && r1["alpha"].as_f64().is_some_and(|a| (a - 0.6).abs() < 0.02)
+                && r1["shadow"] == false
+                && r1["ignoresMouseEvents"] == true
+                && r2["ignoresMouseEvents"] == false;
+            if ok {
+                Ok(json!({ "locked": r1, "unlocked": r2 }))
+            } else {
+                Err(format!("r1={r1}, r2={r2}"))
+            }
+        }),
+        Value::Null,
+    );
+
+    // Rotate 90° CW -> swaps 300x180 to 180x300, flip H, fold -> compact, unfold -> restores 180x300.
+    let transformed = on_main(app, |app| {
+        let _ = crate::pin::rotate_cw(app, "pin-1");
+        let _ = crate::pin::flip_horizontal(app, "pin-1");
+        let after_rot = crate::pin::pin_report(app, "pin-1");
+        let _ = crate::pin::toggle_fold(app, "pin-1");
+        let after_fold = crate::pin::pin_report(app, "pin-1");
+        let _ = crate::pin::toggle_fold(app, "pin-1");
+        let after_unfold = crate::pin::pin_report(app, "pin-1");
+        (after_rot, after_fold, after_unfold)
+    });
+    rec.step(
+        "rotate, flip and fold/unfold",
+        transformed.clone().and_then(|(rot, fold, unfold)| {
+            let (_, _, rw, rh) = rect(&rot["rect"]).ok_or("rot rect missing")?;
+            let (_, _, fw, fh) = rect(&fold["rect"]).ok_or("fold rect missing")?;
+            let (_, _, uw, uh) = rect(&unfold["rect"]).ok_or("unfold rect missing")?;
+            let ok = close(rw, 180.0)
+                && close(rh, 300.0)
+                && rot["info"]["rotation"] == 1
+                && rot["info"]["flippedH"] == true
+                && fold["info"]["folded"] == true
+                && fw <= 97.0
+                && fh <= 97.0
+                && unfold["info"]["folded"] == false
+                && close(uw, 180.0)
+                && close(uh, 300.0);
+            if ok {
+                Ok(json!({ "rotated": rot["rect"], "folded": fold["rect"], "unfolded": unfold["rect"] }))
+            } else {
+                Err(format!("rot={rot}, fold={fold}, unfold={unfold}"))
+            }
+        }),
+        Value::Null,
+    );
+
+    // Copy rotated pin to clipboard and create a second pin straight from clipboard.
+    let clip_roundtrip = on_main(app, move |app| {
+        crate::pin::copy_pin(app, "pin-1")?;
+        let img = crate::clipboard::read_image()?;
+        let info = crate::pin::create_fitted_pin(app, img.rgba, img.width, img.height, img.scale)?;
+        let rep = crate::pin::pin_report(app, &info.label);
+        Ok::<_, String>((img.width, img.height, img.scale, rep))
+    })
+    .and_then(|r| r);
+    rec.step(
+        "copy pin and repin from clipboard",
+        clip_roundtrip.clone().and_then(|(cw, ch, cs, rep)| {
+            let exp_w = (120.0 * scale).round() as u32;
+            let exp_h = (200.0 * scale).round() as u32;
+            if cw == exp_w && ch == exp_h && (cs - scale).abs() < 0.1 && rep["visible"] == true && rep["hasImageView"] == true {
+                Ok(json!({ "clipboardPx": [cw, ch], "scale": cs, "pin2": rep["rect"] }))
+            } else {
+                Err(format!("got {cw}x{ch}@{cs} (expected {exp_w}x{exp_h}@{scale}), rep={rep}"))
+            }
+        }),
+        Value::Null,
+    );
+
+    // Hide all, show all, close all.
+    let lifecycle = on_main(app, |app| {
+        crate::pin::toggle_all_visible(app);
+        let hidden_vis = crate::pin::pin_report(app, "pin-1")["visible"].clone();
+        crate::pin::toggle_all_visible(app);
+        let shown_vis = crate::pin::pin_report(app, "pin-1")["visible"].clone();
+        crate::pin::close_all(app);
+        let (remaining, _, _) = crate::pin::summary(app);
+        json!({ "hiddenVisible": hidden_vis, "shownVisible": shown_vis, "remaining": remaining })
+    });
+    rec.step(
+        "hide all, show all and close all pins",
+        lifecycle.clone().and_then(|v| {
+            if v["hiddenVisible"] == false && v["shownVisible"] == true && v["remaining"] == 0 {
+                Ok(v)
+            } else {
+                Err(format!("lifecycle={v}"))
+            }
+        }),
+        Value::Null,
+    );
+
     rec.finish(started)
 }

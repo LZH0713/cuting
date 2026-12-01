@@ -6,7 +6,7 @@ import { Annotator, COLOR_PRESETS, TEXT_SIZES, WIDTH_PRESETS, type AnnoTool } fr
 import { applyDrag, clamp, cropPixelBounds, MIN_SELECTION as MIN, windowAt, type Drag } from './geometry';
 
 type Dir = Exclude<Drag['kind'], 'new' | 'move'>;
-type Action = 'copy' | 'save' | 'ocr' | 'translate';
+type Action = 'copy' | 'save' | 'pin' | 'ocr' | 'translate';
 type Phase = 'select' | 'toolbar' | 'busy';
 
 const HANDLE_DIRS: Dir[] = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'];
@@ -102,12 +102,13 @@ const inside = (r: Rect, x: number, y: number) => x >= r.x && x <= r.x + r.w && 
 
 function Icon({ name }: {
   name:
-    | 'copy' | 'save' | 'ocr' | 'translate' | 'redo' | 'close' | 'scroll'
+    | 'copy' | 'save' | 'pin' | 'ocr' | 'translate' | 'redo' | 'close' | 'scroll'
     | 'pen' | 'highlighter' | 'arrow' | 'line' | 'rect' | 'ellipse' | 'text' | 'mosaic' | 'undo';
 }) {
   const paths: Record<typeof name, string> = {
     copy: 'M5.5 5.5h7a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1h-7a1 1 0 0 1-1-1v-7a1 1 0 0 1 1-1Zm-3 6v-8a1 1 0 0 1 1-1h8',
     save: 'M8 2.5v8.5m0 0 3-3m-3 3-3-3M2.5 11.5v1.5a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-1.5',
+    pin: 'M9.8 2.5l3.7 3.7-1.1 1.1-1.3-.3-2.5 2.5.4 2-1 1-2.3-2.3-2.9 2.9-.7-.7 2.9-2.9-2.3-2.3 1-1 2 .4 2.5-2.5-.3-1.3 1.1-1.1Z',
     ocr: 'M5.5 2.5h-2a1 1 0 0 0-1 1v2m10-3h-2m3 0v3m0 5v2a1 1 0 0 1-1 1h-2m-7 0h-2a1 1 0 0 1-1-1v-2m0-3v-3m3 3h6m-6 2.5h6m-6 2.5h3.5',
     translate: 'M3 4.5h6M6 3v1.5m1.5 0c-.5 2.5-2.3 4.6-4.5 5.8m1.2-3.6c.8 1.6 2.3 3 4.3 3.6M9 13l2.4-6h.6L14.4 13m-4.6-2h4.4',
     redo: 'M13 8a5 5 0 1 1-1.5-3.5M13 2.5V5h-2.5',
@@ -517,11 +518,12 @@ export function Overlay({ monitorId }: { monitorId: number }) {
       setPhase('select');
       setError(e instanceof Error ? e.message : String(e));
     };
-    if (action === 'copy' || action === 'save') {
+    if (action === 'copy' || action === 'save' || action === 'pin') {
       setBusyBoth(true);
-      setBusyLabel(action === 'copy' ? '正在复制…' : '正在保存…');
+      setBusyLabel(action === 'copy' ? '正在复制…' : action === 'save' ? '正在保存…' : '正在贴图…');
       setPhase('busy');
-      call(action === 'copy' ? 'copy_region' : 'save_region', args).catch(fail);
+      const cmd = action === 'copy' ? 'copy_region' : action === 'save' ? 'save_region' : 'pin_region';
+      call(cmd, args).catch(fail);
       return;
     }
     setBusyBoth(true);
@@ -776,6 +778,14 @@ export function Overlay({ monitorId }: { monitorId: number }) {
       if (sel && sel.w >= MIN && sel.h >= MIN) runAction(p.mode === 'shot' ? 'copy' : p.mode);
       return;
     }
+    if ((e.key === 'p' || e.key === 'P') && !e.metaKey && !e.ctrlKey && !e.altKey && !textEditRef.current) {
+      const sel = selRef.current;
+      if (sel && sel.w >= MIN && sel.h >= MIN && phaseRef.current === 'toolbar') {
+        e.preventDefault();
+        runAction('pin');
+      }
+      return;
+    }
     if (e.key === 'Delete' || e.key === 'Backspace') {
       if (selRef.current) {
         e.preventDefault();
@@ -986,6 +996,7 @@ export function Overlay({ monitorId }: { monitorId: number }) {
             <Icon name="scroll" />
           </button>
           <span className="tool-sep" />
+          <button className="tool" title="贴图（钉在桌面）(P)" onClick={() => runAction('pin')}><Icon name="pin" /></button>
           <button className="tool" title="保存为 PNG" onClick={() => runAction('save')}><Icon name="save" /></button>
           <button className="tool" title="提取文字" onClick={() => runAction('ocr')}><Icon name="ocr" /></button>
           <button className="tool" title="翻译" onClick={() => runAction('translate')}><Icon name="translate" /></button>

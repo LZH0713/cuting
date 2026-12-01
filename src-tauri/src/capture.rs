@@ -12,7 +12,7 @@ use std::time::Duration;
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::AnyThread;
-use objc2_core_foundation::{CFData, CFRetained};
+use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::{
     CGBitmapInfo, CGColorSpace, CGDataProvider, CGDirectDisplayID, CGDisplayBounds, CGDisplayCopyDisplayMode,
     CGDisplayIsMain, CGDisplayMode, CGError, CGGetActiveDisplayList, CGImage, CGImageAlphaInfo,
@@ -27,6 +27,7 @@ use objc2_screen_capture_kit::{
 
 use crate::clog;
 use crate::geo::{cg_rect, MonitorInfo, Rect, WinRect};
+use crate::mem::PixelBuf;
 
 /// `kCVPixelFormatType_32BGRA` ('BGRA'): the layout ScreenCaptureKit hands us.
 const PIXEL_FORMAT_BGRA: u32 = 0x4247_5241;
@@ -88,7 +89,7 @@ pub struct Frame {
     /// Physical pixel size; `rgba` is top-down with a stride of `width * 4`.
     pub width: usize,
     pub height: usize,
-    pub rgba: Arc<Vec<u8>>,
+    pub rgba: Arc<PixelBuf>,
     /// On-screen windows in z-order (front first), local to this monitor.
     pub windows: Vec<WinRect>,
     image: SendImage,
@@ -96,13 +97,14 @@ pub struct Frame {
 
 impl Frame {
     /// A frame from pixels we already have (tests, previews).
-    pub fn from_rgba(monitor: MonitorInfo, width: usize, height: usize, rgba: Vec<u8>) -> Self {
-        let image = rgba_to_image(&rgba, width as u32, height as u32).expect("valid RGBA buffer");
+    pub fn from_rgba(monitor: MonitorInfo, width: usize, height: usize, rgba: impl Into<PixelBuf>) -> Self {
+        let rgba = Arc::new(rgba.into());
+        let image = rgba_buf_to_image(rgba.clone(), width as u32, height as u32).expect("valid RGBA buffer");
         Self {
             monitor,
             width,
             height,
-            rgba: Arc::new(rgba),
+            rgba,
             windows: Vec::new(),
             image: SendImage::new(image),
         }
@@ -124,8 +126,8 @@ impl Frame {
         (r.w >= 1 && r.h >= 1).then_some(r)
     }
 
-    pub fn crop_rgba(&self, r: &IRect) -> Vec<u8> {
-        let mut out = vec![0u8; (r.w * r.h * 4) as usize];
+    pub fn crop_rgba(&self, r: &IRect) -> PixelBuf {
+        let mut out = PixelBuf::zeroed((r.w * r.h * 4) as usize);
         let stride = self.width * 4;
         for row in 0..r.h as usize {
             let src = (r.y as usize + row) * stride + r.x as usize * 4;
@@ -304,12 +306,15 @@ fn shareable_content() -> Result<Retained<SCShareableContent>, String> {
     Ok(unsafe { Retained::from_raw(ptr as *mut SCShareableContent) }.expect("non-null content"))
 }
 
-/// This process's on-screen windows, for the capture exclusion filter.
+/// Pick the `SCWindow`s matching `exclude_ids` for a ScreenCaptureKit filter.
 ///
-/// Whatever of ours is visible when a shot is taken (a stale overlay, the
-/// scroll ring, the result window) must never land in the pixels — the frozen
-/// frames outlive the session they were taken in.
-fn own_windows(content: &SCShareableContent, own_pid: i32) -> Retained<NSArray<SCWindow>> {
+/// Only transient/UI windows owned by us (overlays, scroll ring, result,
+/// settings) should be left out — pinned images (`pin-*`) intentionally stay
+/// visible in subsequent screenshots, matching what the user sees on screen.
+fn excluded_windows(content: &SCShareableContent, exclude_ids: &[u32]) -> Retained<NSArray<SCWindow>> {
+    if exclude_ids.is_empty() {
+        return NSArray::new();
+    }
     // SAFETY: plain getters on `content`.
     let windows = unsafe { content.windows() };
     let mut picked: Vec<Retained<SCWindow>> = Vec::new();
@@ -317,9 +322,10 @@ fn own_windows(content: &SCShareableContent, own_pid: i32) -> Retained<NSArray<S
         // SAFETY: plain getters on a window from `content`.
         let window = unsafe {
             let window = windows.objectAtIndex(i);
-            match window.owningApplication() {
-                Some(app) if app.processID() == own_pid => Some(window),
-                _ => None,
+            if exclude_ids.contains(&window.windowID()) {
+                Some(window)
+            } else {
+                None
             }
         };
         if let Some(window) = window {
@@ -496,7 +502,7 @@ impl RegionCapturer {
     /// One shot, cropped to the region.
     ///
     /// Must run off the main thread: it blocks while ScreenCaptureKit calls.
-    pub fn capture(&self) -> Result<(usize, usize, Vec<u8>), String> {
+    pub fn capture(&self) -> Result<(usize, usize, PixelBuf), String> {
         objc2::rc::autoreleasepool(|_| {
             let image = shot(&self.filter, &self.config)?;
             let region = &self.region;
@@ -521,7 +527,7 @@ impl RegionCapturer {
 /// sanity check. The steady-state loop uses [`RegionCapturer`].
 ///
 /// Must run off the main thread: it blocks while ScreenCaptureKit calls back.
-pub fn capture_full_region_rgba(monitor: &MonitorInfo, region: &IRect) -> Result<(usize, usize, Vec<u8>), String> {
+pub fn capture_full_region_rgba(monitor: &MonitorInfo, region: &IRect) -> Result<(usize, usize, PixelBuf), String> {
     objc2::rc::autoreleasepool(|_| {
         let (display, _filter) = RegionCapturer::build(monitor, &[])?;
         let image = capture_display(&display, monitor, &NSArray::new())?;
@@ -553,7 +559,7 @@ fn swizzle_rows<const R: usize, const G: usize, const B: usize>(
     }
 }
 
-fn image_to_rgba_rect(image: &CGImage, x: usize, y: usize, rw: usize, rh: usize) -> Result<Vec<u8>, String> {
+fn image_to_rgba_rect(image: &CGImage, x: usize, y: usize, rw: usize, rh: usize) -> Result<PixelBuf, String> {
     let (w, h) = (CGImage::width(Some(image)), CGImage::height(Some(image)));
     let bpp = CGImage::bits_per_pixel(Some(image));
     if w == 0 || h == 0 || bpp != 32 {
@@ -582,7 +588,7 @@ fn image_to_rgba_rect(image: &CGImage, x: usize, y: usize, rw: usize, rh: usize)
         v if v == CGImageByteOrderInfo::Order32Little.0 || v == CGImageByteOrderInfo::OrderDefault.0
     );
 
-    let mut out = vec![0u8; rw * rh * 4];
+    let mut out = PixelBuf::zeroed(rw * rh * 4);
     match (little, first(CGImage::alpha_info(Some(image)))) {
         (true, true) => swizzle_rows::<2, 1, 0>(region_src, &mut out, rw, rh, bpr),
         (true, false) => swizzle_rows::<0, 1, 2>(region_src, &mut out, rw, rh, bpr),
@@ -592,7 +598,7 @@ fn image_to_rgba_rect(image: &CGImage, x: usize, y: usize, rw: usize, rh: usize)
     Ok(out)
 }
 
-fn image_to_rgba(image: &CGImage) -> Result<(usize, usize, Vec<u8>), String> {
+fn image_to_rgba(image: &CGImage) -> Result<(usize, usize, PixelBuf), String> {
     let (w, h) = (CGImage::width(Some(image)), CGImage::height(Some(image)));
     let out = image_to_rgba_rect(image, 0, 0, w, h)?;
     Ok((w, h, out))
@@ -600,7 +606,7 @@ fn image_to_rgba(image: &CGImage) -> Result<(usize, usize, Vec<u8>), String> {
 
 /// Convert only `region` directly from a full-display `CGImage` into RGBA8,
 /// avoiding allocating and swizzling the pixels outside the region.
-fn image_to_rgba_region(image: &CGImage, region: &IRect) -> Result<(usize, usize, Vec<u8>), String> {
+fn image_to_rgba_region(image: &CGImage, region: &IRect) -> Result<(usize, usize, PixelBuf), String> {
     if region.x < 0 || region.y < 0 || region.w <= 0 || region.h <= 0 {
         return Err(format!("无效的区域 {:?}", region));
     }
@@ -688,7 +694,7 @@ fn finish_shots(pending: Vec<PendingShot>) -> Result<Vec<(MonitorInfo, SendImage
 struct CaptureReq {
     monitors: Vec<MonitorInfo>,
     own_pid: i32,
-    exclude_own: bool,
+    exclude_ids: Vec<u32>,
     reply: mpsc::Sender<Result<Vec<Frame>, String>>,
 }
 
@@ -698,10 +704,11 @@ static CAPTURE_WORKER: OnceLock<mpsc::Sender<CaptureReq>> = OnceLock::new();
 ///
 /// Runs on a dedicated worker thread so empty-exclusion `SCContentFilter`
 /// handles (which are not `Send`) can be reused across shots whenever none of
-/// our own windows are on screen — eliminating the ~200 ms `SCShareableContent`
-/// enumeration on the hot path. When `exclude_own` is true, or when the cache
-/// is cold / invalidated / errors, a fresh enumeration runs automatically.
-pub fn capture_all(monitors: &[MonitorInfo], own_pid: i32, exclude_own: bool) -> Result<Vec<Frame>, String> {
+/// our excluded windows are on screen — eliminating the ~200 ms
+/// `SCShareableContent` enumeration on the hot path. When `exclude_ids` is
+/// non-empty, or when the cache is cold / invalidated / errors, a fresh
+/// enumeration runs automatically.
+pub fn capture_all(monitors: &[MonitorInfo], own_pid: i32, exclude_ids: &[u32]) -> Result<Vec<Frame>, String> {
     let tx = CAPTURE_WORKER.get_or_init(|| {
         let (tx, rx) = mpsc::channel::<CaptureReq>();
         std::thread::Builder::new()
@@ -713,7 +720,7 @@ pub fn capture_all(monitors: &[MonitorInfo], own_pid: i32, exclude_own: bool) ->
                     // Worker threads have no autorelease pool of their own;
                     // draining per capture keeps ScreenCaptureKit temporaries bounded.
                     let result = objc2::rc::autoreleasepool(|_| {
-                        capture_all_inner(&req.monitors, req.own_pid, req.exclude_own, t0, &mut cache)
+                        capture_all_inner(&req.monitors, req.own_pid, &req.exclude_ids, t0, &mut cache)
                     });
                     let _ = req.reply.send(result);
                 }
@@ -725,7 +732,7 @@ pub fn capture_all(monitors: &[MonitorInfo], own_pid: i32, exclude_own: bool) ->
     tx.send(CaptureReq {
         monitors: monitors.to_vec(),
         own_pid,
-        exclude_own,
+        exclude_ids: exclude_ids.to_vec(),
         reply: reply_tx,
     })
     .map_err(|_| "抓屏工作线程不可用".to_string())?;
@@ -735,7 +742,7 @@ pub fn capture_all(monitors: &[MonitorInfo], own_pid: i32, exclude_own: bool) ->
 fn capture_all_inner(
     monitors: &[MonitorInfo],
     own_pid: i32,
-    exclude_own: bool,
+    exclude_ids: &[u32],
     t0: u128,
     cache: &mut Option<FilterCache>,
 ) -> Result<Vec<Frame>, String> {
@@ -744,7 +751,7 @@ fn capture_all_inner(
 
     // Fast path: when no own windows need exclusion and cached filters cover
     // every active monitor at the current display epoch, shoot straight away.
-    let raw_images = if !exclude_own {
+    let raw_images = if exclude_ids.is_empty() {
         let cached_filters = cache
             .as_ref()
             .filter(|c| c.epoch == epoch && monitors.iter().all(|m| c.filters.contains_key(&m.id)))
@@ -802,8 +809,8 @@ fn capture_all_inner(
                     next_filters.insert(id, filter);
                 }
             }
-            // One shared exclusion list when any own window is on screen.
-            let excluded = if exclude_own { own_windows(&content, own_pid) } else { empty };
+            // One shared exclusion list when any excluded own window is on screen.
+            let excluded = if !exclude_ids.is_empty() { excluded_windows(&content, exclude_ids) } else { empty };
             let need_custom = excluded.count() > 0;
             let mut pending = Vec::with_capacity(monitors.len());
             for monitor in monitors {
@@ -841,7 +848,7 @@ fn capture_all_inner(
         let handles: Vec<_> = raw_images
             .into_iter()
             .map(|(monitor, image, t)| {
-                scope.spawn(move || -> Result<(MonitorInfo, SendImage, usize, usize, Vec<u8>), String> {
+                scope.spawn(move || -> Result<(MonitorInfo, SendImage, usize, usize, PixelBuf), String> {
                     let cg = image.get();
                     let (width, height, rgba) = image_to_rgba(&cg)?;
                     if (width, height) != (monitor.pixel_width as usize, monitor.pixel_height as usize) {
@@ -916,13 +923,55 @@ pub fn encode_png(rgba: &[u8], width: u32, height: u32, pixels_per_point: f64) -
     Ok(out)
 }
 
-/// Build a CGImage from plain RGBA8 pixels (used by tests and previews).
-pub fn rgba_to_image(rgba: &[u8], width: u32, height: u32) -> Option<CFRetained<CGImage>> {
+unsafe extern "C-unwind" fn release_pixel_buf(
+    info: *mut std::ffi::c_void,
+    _data: std::ptr::NonNull<std::ffi::c_void>,
+    _size: usize,
+) {
+    if !info.is_null() {
+        // SAFETY: `info` came from `Arc::into_raw` when creating this `CGDataProvider`.
+        drop(unsafe { Arc::from_raw(info.cast::<PixelBuf>()) });
+    }
+}
+
+/// Zero-copy `CGImage` backed directly by an `Arc<PixelBuf>` (`mmap` for large
+/// images): avoids copying multi-megabyte pixels into `CFData` / `xzone malloc`
+/// and immediately unmaps pages when both the `CGImage` and Rust owners drop.
+pub fn rgba_buf_to_image(rgba: Arc<PixelBuf>, width: u32, height: u32) -> Option<CFRetained<CGImage>> {
+    rgba_buf_to_image_with_alpha(rgba, width, height, CGImageAlphaInfo::PremultipliedLast)
+}
+
+/// Zero-copy `CGImage` with straight alpha (`CGImageAlphaInfo::Last`),
+/// preserving partial transparency for clipboard PNGs and pins.
+pub fn rgba_buf_to_image_alpha(rgba: Arc<PixelBuf>, width: u32, height: u32) -> Option<CFRetained<CGImage>> {
+    rgba_buf_to_image_with_alpha(rgba, width, height, CGImageAlphaInfo::Last)
+}
+
+fn rgba_buf_to_image_with_alpha(
+    rgba: Arc<PixelBuf>,
+    width: u32,
+    height: u32,
+    alpha: CGImageAlphaInfo,
+) -> Option<CFRetained<CGImage>> {
+    let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    if expected == 0 || rgba.len() < expected {
+        return None;
+    }
     let color_space = CGColorSpace::new_device_rgb()?;
-    let data = CFData::from_bytes(rgba);
-    let provider = CGDataProvider::with_cf_data(Some(&data))?;
-    let info = CGBitmapInfo(CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::OrderDefault.0);
-    // SAFETY: the provider holds the bytes, sizes match the buffer, the rest are values.
+    let ptr = rgba.as_ptr();
+    let info_ptr = Arc::into_raw(rgba) as *mut std::ffi::c_void;
+    // SAFETY: `ptr` points into the heap/mmap backing owned by `Arc<PixelBuf>`
+    // kept alive by `info_ptr` until `release_pixel_buf` runs.
+    let provider = unsafe {
+        CGDataProvider::with_data(info_ptr, ptr.cast(), expected, Some(release_pixel_buf))
+    };
+    let Some(provider) = provider else {
+        // Provider creation failed: reclaim our Arc reference immediately.
+        drop(unsafe { Arc::from_raw(info_ptr.cast::<PixelBuf>()) });
+        return None;
+    };
+    let info = CGBitmapInfo(alpha.0 | CGImageByteOrderInfo::OrderDefault.0);
+    // SAFETY: provider holds the buffer for `expected` bytes matching `width * height * 4`.
     unsafe {
         CGImage::new(
             width as usize,
@@ -940,36 +989,57 @@ pub fn rgba_to_image(rgba: &[u8], width: u32, height: u32) -> Option<CFRetained<
     }
 }
 
-/// Decode a PNG file into RGBA8.
+/// Build a CGImage from plain RGBA8 pixels (used by tests and small previews).
+pub fn rgba_to_image(rgba: &[u8], width: u32, height: u32) -> Option<CFRetained<CGImage>> {
+    rgba_buf_to_image(Arc::new(PixelBuf::from_slice(rgba)), width, height)
+}
+
+/// Decode a PNG file into RGBA8 (`PixelBuf`, bypassing `xzone malloc` for large
+/// layers such as full-screen annotations or clipboard PNGs).
 ///
-/// Every caller feeds it PNGs this app encoded itself (annotation layers,
-/// debug dumps), so the strict 8-bit-per-channel paths cover reality; anything
-/// exotic is refused rather than half-converted.
-pub fn decode_png(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+/// Every caller feeds it PNGs this app or macOS encoded, so the strict
+/// 8-bit-per-channel paths cover reality; anything exotic is refused rather
+/// than half-converted.
+pub fn decode_png(bytes: &[u8]) -> Result<(u32, u32, PixelBuf), String> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::EXPAND);
     let mut reader = decoder.read_info().map_err(|e| format!("PNG 解码失败：{e}"))?;
-    let mut buf = vec![0u8; reader.output_buffer_size().unwrap_or(0)];
+    let mut buf = PixelBuf::zeroed(reader.output_buffer_size().unwrap_or(0));
     let info = reader.next_frame(&mut buf).map_err(|e| format!("PNG 解码失败：{e}"))?;
     let (w, h) = (info.width, info.height);
     let len = w as usize * h as usize * 4;
     let rgba = match (info.color_type, info.bit_depth) {
-        (png::ColorType::Rgba, png::BitDepth::Eight) => buf[..len].to_vec(),
+        (png::ColorType::Rgba, png::BitDepth::Eight) => {
+            buf.truncate(len);
+            buf
+        }
         (png::ColorType::Rgb, png::BitDepth::Eight) => {
-            let mut out = Vec::with_capacity(len);
-            for px in buf[..w as usize * h as usize * 3].chunks_exact(3) {
-                out.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            let mut out = PixelBuf::zeroed(len);
+            for (src, dst) in buf[..w as usize * h as usize * 3]
+                .chunks_exact(3)
+                .zip(out.chunks_exact_mut(4))
+            {
+                dst[0] = src[0];
+                dst[1] = src[1];
+                dst[2] = src[2];
+                dst[3] = 255;
             }
             out
         }
-        (png::ColorType::Grayscale, png::BitDepth::Eight) => buf[..w as usize * h as usize]
-            .iter()
-            .flat_map(|&g| [g, g, g, 255])
-            .collect(),
+        (png::ColorType::Grayscale, png::BitDepth::Eight) => {
+            let mut out = PixelBuf::zeroed(len);
+            for (&g, dst) in buf[..w as usize * h as usize].iter().zip(out.chunks_exact_mut(4)) {
+                dst.copy_from_slice(&[g, g, g, 255]);
+            }
+            out
+        }
         (png::ColorType::GrayscaleAlpha, png::BitDepth::Eight) => {
-            let mut out = Vec::with_capacity(len);
-            for px in buf[..w as usize * h as usize * 2].chunks_exact(2) {
-                out.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
+            let mut out = PixelBuf::zeroed(len);
+            for (src, dst) in buf[..w as usize * h as usize * 2]
+                .chunks_exact(2)
+                .zip(out.chunks_exact_mut(4))
+            {
+                dst.copy_from_slice(&[src[0], src[0], src[0], src[1]]);
             }
             out
         }
@@ -985,11 +1055,11 @@ pub fn decode_png(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
 ///
 /// An opaque layer (the mosaic tool pastes real pixels in) simply replaces the
 /// crop, which is what "drawn on top" should mean there too.
-pub fn composite_overlay(base: &[u8], over: &[u8]) -> Result<Vec<u8>, String> {
+pub fn composite_overlay(base: &[u8], over: &[u8]) -> Result<PixelBuf, String> {
     if base.len() != over.len() {
         return Err(format!("标注图层与截图尺寸不匹配（{} vs {} 字节）", over.len(), base.len()));
     }
-    let mut out = base.to_vec();
+    let mut out = PixelBuf::from_slice(base);
     for (dst, src) in out.chunks_exact_mut(4).zip(over.chunks_exact(4)) {
         let a = src[3] as u32;
         if a == 0 {
@@ -1113,7 +1183,7 @@ pub fn union_frame(frames: &[Frame]) -> Option<Frame> {
     let width = (union.w * max_scale).round() as usize;
     let height = (union.h * max_scale).round() as usize;
     // Gaps between displays: a dark shade reads as "desktop behind the mask".
-    let mut rgba = vec![0u8; width * height * 4];
+    let mut rgba = PixelBuf::zeroed(width * height * 4);
     for chunk in rgba.chunks_exact_mut(4) {
         chunk.copy_from_slice(&[26, 26, 26, 255]);
     }
@@ -1231,7 +1301,7 @@ mod tests {
             pixel_height: h as u32,
             is_main: true,
         };
-        Frame::from_rgba(monitor, w, h, (0..w * h * 4).map(|i| i as u8).collect())
+        Frame::from_rgba(monitor, w, h, (0..w * h * 4).map(|i| i as u8).collect::<Vec<_>>())
     }
 
     #[test]
@@ -1353,6 +1423,16 @@ mod tests {
         assert_eq!(px(0, 0), &[200, 10, 20, 255]); // display 1
         assert_eq!(px(9, 4), &[26, 26, 26, 255]);  // gap between displays
         assert_eq!(px(15, 7), &[10, 20, 220, 255]); // display 2 upscaled 2x
+    }
+
+    #[test]
+    fn zero_copy_cgimage_releases_pixel_buf_on_drop() {
+        let buf = Arc::new(PixelBuf::zeroed(512 * 1024));
+        assert_eq!(Arc::strong_count(&buf), 1);
+        let img = rgba_buf_to_image_alpha(buf.clone(), 512, 256).expect("valid CGImage");
+        assert_eq!(Arc::strong_count(&buf), 2);
+        drop(img);
+        assert_eq!(Arc::strong_count(&buf), 1);
     }
 
     #[test]

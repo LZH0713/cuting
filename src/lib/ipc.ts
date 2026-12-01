@@ -61,7 +61,7 @@ export interface TestReport {
 }
 
 export interface Settings {
-  hotkeys: { shot: string; ocr: string; translate: string };
+  hotkeys: { shot: string; ocr: string; translate: string; pin: string };
   ocrLanguages: string[];
   targetLang: string;
   translator: TranslatorConfig;

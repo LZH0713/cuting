@@ -651,39 +651,49 @@ body {
   position: fixed;
   inset: 0;
   display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 10px 12px;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
   background: rgba(17, 24, 39, 0.94);
   color: #fff;
   user-select: none;
   -webkit-user-select: none;
-}
-
-.scroll-panel .thumb {
-  width: 64px;
-  height: 84px;
-  flex: none;
-  display: grid;
-  place-items: center;
   overflow: hidden;
-  border-radius: 6px;
-  border: 1px solid rgba(255, 255, 255, 0.25);
-  background: rgba(255, 255, 255, 0.08);
 }
 
-.scroll-panel .thumb img {
-  width: 100%;
-  object-fit: cover;
-  object-position: top;
-}
-
-.scroll-panel .info {
-  flex: 1;
-  min-width: 0;
+.scroll-header {
+  flex: none;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 3px;
+  padding: 2px 2px 4px;
+  cursor: grab;
+}
+
+.scroll-header:active {
+  cursor: grabbing;
+}
+
+.scroll-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.scroll-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #22c55e;
+  box-shadow: 0 0 0 2px rgba(34, 197, 94, 0.25);
+  animation: scroll-pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes scroll-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.45; }
 }
 
 .scroll-panel .title {
@@ -691,25 +701,97 @@ body {
   font-weight: 600;
 }
 
-.scroll-panel .status {
-  font-size: 12px;
-  color: rgba(255, 255, 255, 0.75);
+.scroll-meta {
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.72);
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 
-.scroll-panel .status b {
+.scroll-meta b {
   color: #fff;
-  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+.scroll-panel .status {
+  font-size: 11.5px;
+  color: rgba(255, 255, 255, 0.65);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.scroll-preview-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.scroll-preview {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(0, 0, 0, 0.36);
+}
+
+.scroll-preview::-webkit-scrollbar {
+  width: 6px;
+}
+
+.scroll-preview::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.scroll-preview::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.28);
+  border-radius: 3px;
+}
+
+.scroll-preview::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.45);
+}
+
+.scroll-preview img {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.scroll-preview-empty {
+  height: 100%;
+  display: grid;
+  place-items: center;
+  color: rgba(255, 255, 255, 0.5);
+  font-size: 12px;
+}
+
+.scroll-panel .scroll-jump-btn {
+  position: absolute;
+  left: 50%;
+  bottom: 8px;
+  transform: translateX(-50%);
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(17, 24, 39, 0.88);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.35);
+  font-size: 11px;
 }
 
 .scroll-panel .actions {
-  display: flex;
-  flex-direction: column;
+  flex: none;
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
   gap: 6px;
 }
 
 .scroll-panel button {
-  padding: 5px 12px;
+  padding: 6px 10px;
   border: 0;
   border-radius: 7px;
   /* 不透明底：面板悬浮在任意内容上，透明按钮会看不清 */

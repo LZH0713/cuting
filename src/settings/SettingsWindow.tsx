@@ -196,6 +196,7 @@ export function SettingsWindow() {
           <HotkeyRecorder label="截图" value={settings.hotkeys.shot} onChange={(v) => patch({ hotkeys: { ...settings.hotkeys, shot: v } })} />
           <HotkeyRecorder label="提取文字" value={settings.hotkeys.ocr} onChange={(v) => patch({ hotkeys: { ...settings.hotkeys, ocr: v } })} />
           <HotkeyRecorder label="截图翻译" value={settings.hotkeys.translate} onChange={(v) => patch({ hotkeys: { ...settings.hotkeys, translate: v } })} />
+          <HotkeyRecorder label="剪贴板贴图" value={settings.hotkeys.pin} onChange={(v) => patch({ hotkeys: { ...settings.hotkeys, pin: v } })} />
           <span className="note">点击快捷键后直接按下新的组合键，至少带一个修饰键（⌘ ⌥ ⌃ ⇧）。退格清除，Esc 取消。改完在底部保存。</span>
           <label className="field">
             <span>保存位置</span>

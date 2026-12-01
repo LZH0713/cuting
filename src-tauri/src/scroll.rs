@@ -25,6 +25,7 @@ use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindo
 use crate::capture::{self, IRect};
 use crate::clog;
 use crate::geo::{MonitorInfo, Rect};
+use crate::mem::PixelBuf;
 use crate::util::{file_stamp, lock, now_ms};
 use crate::AppState;
 
@@ -48,11 +49,13 @@ const MAX_MISSES: u32 = 40;
 /// A scroll session that has found no new content for this long ends itself,
 /// so a forgotten panel doesn't capture the screen forever.
 const IDLE_TIMEOUT_MS: u64 = 10 * 60 * 1000;
-/// Width of the live preview thumbnail in the control panel.
-const PREVIEW_WIDTH: u32 = 160;
+/// Width of the live preview image in the control panel (2x sharp at ~240 pt).
+const PREVIEW_WIDTH: u32 = 480;
 /// Minimum gap between panel preview updates.
-const PREVIEW_THROTTLE_MS: u64 = 500;
-const PANEL_SIZE: (f64, f64) = (302.0, 122.0);
+const PREVIEW_THROTTLE_MS: u64 = 300;
+const PANEL_WIDTH: f64 = 268.0;
+const PANEL_MIN_HEIGHT: f64 = 380.0;
+const PANEL_MAX_HEIGHT: f64 = 640.0;
 
 // ------------------------------------------------------------------ stitching
 
@@ -60,7 +63,7 @@ const PANEL_SIZE: (f64, f64) = (302.0, 122.0);
 pub struct Stitched {
     pub width: usize,
     pub height: usize,
-    pub rgba: Vec<u8>,
+    pub rgba: PixelBuf,
 }
 
 impl Stitched {
@@ -71,10 +74,8 @@ impl Stitched {
         let w = self.width;
         let old_h = self.height;
         let new_rows = frame_h + offset - old_h;
-        self.rgba.resize((old_h + new_rows) * w * 4, 0);
         let src = (old_h - offset) * w * 4;
-        let dst = old_h * w * 4;
-        self.rgba[dst..].copy_from_slice(&frame[src..]);
+        self.rgba.extend_from_slice(&frame[src..]);
         self.height = old_h + new_rows;
     }
 }
@@ -288,6 +289,7 @@ pub mod stitch {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use crate::mem::PixelBuf;
         use crate::scroll::Stitched;
 
         fn scroll_offset(stitched: &[u8], sh: usize, frame: &[u8], fh: usize, w: usize) -> Option<usize> {
@@ -455,7 +457,7 @@ pub mod stitch {
 
         #[test]
         fn append_continues_the_canvas() {
-            let mut stitched = Stitched { width: W, height: H, rgba: canvas() };
+            let mut stitched = Stitched { width: W, height: H, rgba: PixelBuf::from_vec(canvas()) };
             let d = 6;
             // A frame fully made of page content: appending its tail extends
             // the canvas with the rows the canvas has never seen.
@@ -498,7 +500,7 @@ pub struct Job {
     pub image: Mutex<Stitched>,
     /// The previous captured frame, for the settle check: mid-gesture frames
     /// move every tick, so only a repeated frame is worth matching.
-    pub last_frame: Mutex<Option<Vec<u8>>>,
+    pub last_frame: Mutex<Option<PixelBuf>>,
     /// The downscaled preview rendered so far — new canvas rows are appended
     /// incrementally instead of rescaling the whole (potentially huge) image
     /// on every stitch.
@@ -519,13 +521,13 @@ pub struct Job {
     pub previous_app_pid: Option<i32>,
 }
 
-/// The panel preview, kept in sync incrementally.
+/// The panel preview, kept in sync incrementally (`mmap`-backed for tall previews).
 #[derive(Default)]
 pub struct PreviewCache {
     factor: u32,
     width: u32,
     height: u32,
-    rgba: Vec<u8>,
+    rgba: PixelBuf,
 }
 
 pub fn is_active(app: &AppHandle) -> bool {
@@ -607,7 +609,7 @@ pub fn start(
 /// still holding the job Arc) sees a consistent empty canvas instead of a
 /// stale height over an empty buffer — the stitcher and the preview
 /// downscaler would both index out of bounds on that.
-fn take_canvas(job: &Job) -> (usize, usize, Vec<u8>, f64) {
+fn take_canvas(job: &Job) -> (usize, usize, PixelBuf, f64) {
     let mut image = lock(&job.image);
     let out = (image.width, image.height, std::mem::take(&mut image.rgba), job.scale);
     image.width = 0;
@@ -640,7 +642,7 @@ pub fn copy(app: &AppHandle) -> Result<(usize, usize), String> {
     let (width, height, rgba, scale) = take_canvas(&job);
     clog!("scroll copy: {}x{} px", width, height);
     let _ = app.run_on_main_thread(move || {
-        let Some(image) = capture::rgba_to_image(&rgba, width as u32, height as u32) else {
+        let Some(image) = capture::rgba_buf_to_image(Arc::new(rgba), width as u32, height as u32) else {
             clog!("scroll copy: could not build the image");
             return;
         };
@@ -650,6 +652,22 @@ pub fn copy(app: &AppHandle) -> Result<(usize, usize), String> {
     });
     teardown(app);
     Ok((width, height))
+}
+
+/// Finish and pin the stitched image as a floating window on the desktop.
+pub fn pin(app: &AppHandle) -> Result<(), String> {
+    let job = stop(app, true).ok_or("没有进行中的长截图")?;
+    let (width, height, rgba, scale) = take_canvas(&job);
+    clog!("scroll pin: {}x{} px", width, height);
+    teardown(app);
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Err(e) = crate::pin::create_fitted_pin(&handle, rgba, width as u32, height as u32, scale) {
+            clog!("scroll pin failed: {e}");
+            crate::overlay::alert(&handle, "贴图失败", e);
+        }
+    });
+    Ok(())
 }
 
 /// Stop without producing anything.
@@ -744,11 +762,12 @@ fn spawn_loop(app: AppHandle, job: Arc<Job>) {
             if job.stop.load(Ordering::Relaxed) {
                 break;
             }
-            let mut frame_result: Result<(usize, usize, Vec<u8>), String> = Err("capture not built".into());
+            let mut frame_result: Result<(usize, usize, PixelBuf), String> = Err("capture not built".into());
             if let Some(tf) = &job.test_frames {
                 // Play back the self test's frames instead of the screen.
                 let i = (job.test_idx.fetch_add(1, Ordering::Relaxed) as usize).min(tf.len().saturating_sub(1));
-                frame_result = Ok(tf[i].clone());
+                let (tw, th, ref data) = tf[i];
+                frame_result = Ok((tw, th, PixelBuf::from_slice(data)));
             } else {
                 if capturer.is_none() {
                     // Read live outline/panel window IDs after `ensure_windows`
@@ -993,13 +1012,13 @@ pub fn progress(app: &AppHandle) -> Option<Progress> {
 fn progress_of(job: &Job) -> Progress {
     let image = lock(&job.image);
     let factor = (((image.width as u32) + PREVIEW_WIDTH - 1) / PREVIEW_WIDTH).max(1);
-    let (pw, ph, preview) = {
+    let (pw, ph, png) = {
         let mut cache = lock(&job.preview);
         let target_w = image.width as u32 / factor;
         if cache.factor != factor || cache.width != target_w {
             // First render (or a size change, which can't happen mid-session).
             let (w, h, rgba) = capture::downscale_rgba(&image.rgba, image.width as u32, image.height as u32, factor);
-            *cache = PreviewCache { factor, width: w, height: h, rgba };
+            *cache = PreviewCache { factor, width: w, height: h, rgba: PixelBuf::from_vec(rgba) };
         } else {
             // Incremental: old scaled rows never change, so only the rows
             // below the cache line get downscaled — a fresh 150 px jump costs
@@ -1007,15 +1026,18 @@ fn progress_of(job: &Job) -> Progress {
             let to = image.height as usize / factor as usize;
             if to > cache.height as usize {
                 let (cw, sh, from, ch) = (cache.width as usize, image.height as usize, cache.height as usize, factor as usize);
-                append_scaled_rows(&mut cache.rgba, cw, &image.rgba, image.width as usize, sh, from, to, ch);
+                let mut rows = Vec::with_capacity((to - from) * cw * 4);
+                append_scaled_rows(&mut rows, cw, &image.rgba, image.width as usize, sh, from, to, ch);
+                cache.rgba.extend_from_slice(&rows);
                 cache.height = to as u32;
             }
         }
-        (cache.width, cache.height, cache.rgba.clone())
+        let png = capture::encode_png(&cache.rgba, cache.width, cache.height, 1.0).unwrap_or_default();
+        (cache.width, cache.height, png)
     };
     let (w_px, h_px, frames) = (image.width, image.height, job.frames.load(Ordering::Relaxed));
     drop(image);
-    let png = capture::encode_png(&preview, pw, ph, 1.0).unwrap_or_default();
+    let _ = (pw, ph);
     Progress {
         width_px: w_px,
         height_px: h_px,
@@ -1082,18 +1104,19 @@ pub(crate) fn ensure_window(app: &AppHandle, label: &str) -> Result<WebviewWindo
         .title("Cuting 长截图")
         .decorations(false)
         .transparent(true)
-        .shadow(false)
+        .shadow(label == PANEL_LABEL)
         .always_on_top(true)
         .visible_on_all_workspaces(true)
         .skip_taskbar(true)
         .resizable(false)
         .focused(false)
         .visible(false)
+        .accept_first_mouse(true)
         .build()
         .map_err(|e| format!("创建长截图窗口失败：{e}"))
 }
 
-pub(crate) fn configure(level_window: &NSWindow, pass_through: bool) {
+pub(crate) fn configure(level_window: &NSWindow, pass_through: bool, shadow: bool) {
     level_window.setLevel(NSScreenSaverWindowLevel);
     level_window.setCollectionBehavior(
         NSWindowCollectionBehavior::CanJoinAllSpaces
@@ -1102,32 +1125,64 @@ pub(crate) fn configure(level_window: &NSWindow, pass_through: bool) {
             | NSWindowCollectionBehavior::IgnoresCycle,
     );
     level_window.setAnimationBehavior(objc2_app_kit::NSWindowAnimationBehavior::None);
-    level_window.setHasShadow(false);
+    level_window.setHasShadow(shadow);
     level_window.setIgnoresMouseEvents(pass_through);
 }
 
-/// Where the control panel goes: beside the region, falling back to below or
-/// above it, always inside the monitor.
-fn panel_frame(region: &Rect, monitor: &Rect) -> Rect {
-    let (w, h) = PANEL_SIZE;
+/// Start a native macOS WindowServer drag for the scroll control panel header.
+pub fn start_panel_drag(window: &WebviewWindow) {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    if objc2_app_kit::NSEvent::pressedMouseButtons() & 1 == 0 {
+        return;
+    }
+    let Some(ns) = crate::overlay::ns_window(window) else { return };
+    let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+    let win_num = ns.windowNumber();
+    let event = app
+        .currentEvent()
+        .filter(|e| {
+            matches!(
+                e.r#type(),
+                objc2_app_kit::NSEventType::LeftMouseDown | objc2_app_kit::NSEventType::LeftMouseDragged
+            ) && e.windowNumber() == win_num
+        })
+        .or_else(|| {
+            let loc = ns.convertPointFromScreen(objc2_app_kit::NSEvent::mouseLocation());
+            objc2_app_kit::NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+                objc2_app_kit::NSEventType::LeftMouseDown,
+                loc,
+                objc2_app_kit::NSEventModifierFlags::empty(),
+                objc2_foundation::NSProcessInfo::processInfo().systemUptime(),
+                win_num,
+                None,
+                0,
+                1,
+                1.0,
+            )
+        });
+    if let Some(event) = event {
+        ns.performWindowDragWithEvent(&event);
+    }
+}
+
+/// Where the tall live-preview sidebar goes: parked beside the capture region
+/// matching its height (clamped to a comfortable range), falling back to the
+/// right edge of the monitor for full-width selections (ScreenCaptureKit
+/// excludes the panel by window id so captured pixels stay clean).
+pub(crate) fn panel_frame(region: &Rect, monitor: &Rect) -> Rect {
+    let w = PANEL_WIDTH.min((monitor.w - 24.0).max(200.0));
+    let max_h = (monitor.h - 48.0).max(260.0).min(PANEL_MAX_HEIGHT);
+    let min_h = PANEL_MIN_HEIGHT.min(max_h);
+    let h = region.h.clamp(min_h, max_h);
     let margin = 12.0;
-    let mut x = region.right() + margin;
-    if x + w > monitor.right() - 4.0 {
-        x = region.x - w - margin;
-    }
-    if x < monitor.x + 4.0 {
-        x = region.x.clamp(monitor.x + 4.0, (monitor.right() - w - 4.0).max(monitor.x + 4.0));
-    }
-    let mut y = region.y.clamp(monitor.y + 4.0, (monitor.bottom() - h - 4.0).max(monitor.y + 4.0));
-    if x >= region.right() || region.x >= x + w {
-        // Panel is beside the region; keep its top near the region's top.
+    let x = if region.right() + margin + w <= monitor.right() - 8.0 {
+        region.right() + margin
+    } else if region.x - margin - w >= monitor.x + 8.0 {
+        region.x - margin - w
     } else {
-        y = if region.bottom() + margin + h <= monitor.bottom() {
-            region.bottom() + margin
-        } else {
-            (region.y - h - margin).max(monitor.y + 4.0)
-        };
-    }
+        (monitor.right() - w - 12.0).max(monitor.x + 8.0)
+    };
+    let y = region.y.clamp(monitor.y + 12.0, (monitor.bottom() - h - 12.0).max(monitor.y + 12.0));
     Rect::new(x, y, w, h)
 }
 
@@ -1137,7 +1192,7 @@ fn panel_frame(region: &Rect, monitor: &Rect) -> Rect {
 pub(crate) fn ensure_driver_window(app: &AppHandle, rect: &Rect) -> Result<WebviewWindow, String> {
     let window = ensure_window(app, DRIVER_LABEL)?;
     if let Some(ns) = crate::overlay::ns_window(&window) {
-        configure(&ns, false);
+        configure(&ns, false, false);
         ns.setFrame_display(crate::overlay::to_ns_rect(rect), false);
         ns.orderFrontRegardless();
     }
@@ -1148,7 +1203,7 @@ fn ensure_windows(app: &AppHandle, region: &Rect, monitor_rect: &Rect) -> Result
     MainThreadMarker::new().ok_or("ensure_windows must run on the main thread")?;
     let outline = ensure_window(app, OUTLINE_LABEL)?;
     if let Some(ns) = crate::overlay::ns_window(&outline) {
-        configure(&ns, true);
+        configure(&ns, true, false);
         // The border must never overlap the captured region: the outline
         // window is inflated so its stroke lives entirely outside `region`.
         // Whether or not ScreenCaptureKit honours the window exclusion, the
@@ -1160,12 +1215,37 @@ fn ensure_windows(app: &AppHandle, region: &Rect, monitor_rect: &Rect) -> Result
     }
     let panel = ensure_window(app, PANEL_LABEL)?;
     if let Some(ns) = crate::overlay::ns_window(&panel) {
-        configure(&ns, false);
+        configure(&ns, false, true);
         ns.setFrame_display(crate::overlay::to_ns_rect(&panel_frame(region, monitor_rect)), false);
         ns.orderFrontRegardless();
+        ns.invalidateShadow();
         // The panel takes the keys (Enter saves, Esc cancels). Scrolling stays
         // positional on macOS, so this never steals it from the target app.
         ns.makeKeyWindow();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod panel_tests {
+    use super::*;
+
+    #[test]
+    fn panel_frame_parks_beside_region_and_matches_height() {
+        let mon = Rect::new(0.0, 0.0, 1512.0, 982.0);
+        // Normal center-left region -> parks to the right, matching height 500pt.
+        let r = panel_frame(&Rect::new(200.0, 150.0, 700.0, 500.0), &mon);
+        assert_eq!(r, Rect::new(912.0, 150.0, PANEL_WIDTH, 500.0));
+        // Region near right edge -> flips to the left.
+        let l = panel_frame(&Rect::new(750.0, 100.0, 700.0, 420.0), &mon);
+        assert_eq!(l, Rect::new(750.0 - 12.0 - PANEL_WIDTH, 100.0, PANEL_WIDTH, 420.0));
+        // Full-width region -> docks cleanly inside right edge of monitor.
+        let full = panel_frame(&Rect::new(20.0, 40.0, 1470.0, 800.0), &mon);
+        assert_eq!(full.w, PANEL_WIDTH);
+        assert_eq!(full.h, PANEL_MAX_HEIGHT);
+        assert!(full.right() <= mon.right() - 8.0);
+        // Short region -> still gets at least PANEL_MIN_HEIGHT for readable preview.
+        let short = panel_frame(&Rect::new(200.0, 300.0, 600.0, 180.0), &mon);
+        assert_eq!(short.h, PANEL_MIN_HEIGHT);
+    }
 }

@@ -12,7 +12,8 @@ Tauri + Rust + React，安装包约 7 MB，OCR 走 Apple Vision（离线、免�
 
 - **截图**：全局快捷键框选（默认 `Alt+A`），多显示器、Retina 原生分辨率、sRGB
 - **选区**：拖拽框选、单击自动吸附窗口、8 向手柄微调、放大镜（十字线 + `#RRGGBB` 取色）
-- **工具条**：选区右下角直接复制（Enter）、保存 PNG、提取文字、翻译；右键逐步退出
+- **工具条**：选区右下角直接复制（Enter）、贴图（P）、保存 PNG、标注、长截图、提取文字、翻译；右键逐步退出
+- **贴图（钉在桌面）**：支持选区贴图、长截图贴图与剪贴板贴图（默认快捷键 `Alt+Shift+P`）；原生置顶悬浮、拖拽移动、滚轮/角标缩放、`Option/Shift + 滚轮` 调透明度、旋转/翻转、收起缩略图、鼠标穿透、右键菜单与直接 OCR/翻译/复制/保存
 - **OCR**：Apple Vision，离线识别中英文混排；结果可编辑后复制
 - **翻译**：有道翻译（官方接口，国内直连）/ Google（免配置）/ DeepL / 百度 / OpenAI 兼容接口
 - **剪贴板**：图片按屏幕逻辑尺寸写入，贴进备忘录/Pages/Word 不会变大
@@ -59,6 +60,10 @@ CUTING_SELFTEST_FIXTURE="$PWD/target/ocr-fixture.png" \
 CUTING_SELFTEST_OUT=/tmp/cuting-st CUTING_SELFTEST_SCOPE=settings \
 CUTING_CONFIG_DIR=/tmp/cuting-st/config \
   src-tauri/target/release/bundle/macos/Cuting.app/Contents/MacOS/cuting
+
+# 贴图自测（不抢焦点）：覆盖层贴图、缩放/透明度/旋转/翻转/收起/穿透、剪贴板回环贴图
+CUTING_SELFTEST_OUT=/tmp/cuting-pin CUTING_SELFTEST_SCOPE=pin \
+  src-tauri/target/release/bundle/macos/Cuting.app/Contents/MacOS/cuting
 ```
 
 ### 代码签名
@@ -94,7 +99,9 @@ CUTING_CONFIG_DIR=/tmp/cuting-st/config \
 src-tauri/src/
   capture.rs    ScreenCaptureKit 抓屏、显示器/窗口几何、PNG 编解码、放大镜渲染
   overlay.rs    覆盖层窗口生命周期、热键、原生放大镜、AppKit 胶水
-  clipboard.rs  按逻辑尺寸写剪贴板
+  pin.rs        纯原生 AppKit 悬浮贴图窗（无 WebView，SF Symbols 悬浮条、零拷贝 CGImage）
+  mem.rs        基于 mmap/munmap 的大像素缓冲（释放即归还内核，避免 xzone 缓存滞留）
+  clipboard.rs  按逻辑尺寸读写剪贴板图片
   ocr.rs        Vision 文字识别 + 行合并
   translate.rs  翻译服务（v3 签名等各响应格式的纯函数解析器）
   proxy.rs      代理配置、HTTP 客户端、连接测试、本地代理端口探测
@@ -105,6 +112,7 @@ src-tauri/src/
   geo.rs util.rs
 src/
   overlay/   选区覆盖层（React）
+  scroll/    长截图浮框与控制面板
   result/    识别/翻译结果窗
   settings/  设置窗
   lib/ipc.ts
