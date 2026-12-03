@@ -752,7 +752,7 @@ dependencies = [
 
 [[package]]
 name = "cuting"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64 0.23.1",
  "block2",
