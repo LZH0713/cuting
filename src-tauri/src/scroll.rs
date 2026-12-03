@@ -91,15 +91,68 @@ pub mod stitch {
     /// A candidate counts as a match below this mean absolute difference
     /// (0–255 grayscale units).
     const MEAN_DIFF_MAX: i64 = 10;
-    /// A strip flatter than this (a UI row's solid padding) matches anywhere
-    /// and is refused — see `scroll_offset` for how we walk around it.
-    const FLAT_DIFF: i64 = 2;
+    /// Minimum mean absolute deviation (times 2, so `3` means 1.5 grayscale
+    /// units) for a strip to count as textured instead of solid padding.
+    const FLAT_DEV_2X: i64 = 3;
     /// Row-step while walking up for a textured strip.
     const WALK_STEP: usize = 16;
-    /// How far up the canvas the walk may go.
-    const WALK_LIMIT: usize = 400;
+    /// Minimum / maximum walk-up range from the canvas bottom.
+    const WALK_MIN: usize = 400;
+    const WALK_MAX: usize = 2400;
     /// Gap between the primary and the verification strip (one UI row).
     const VERIFY_OFFSET: usize = 160;
+    /// Maximum primary candidates to cross-check per anchor.
+    const MAX_VERIFY_CANDIDATES: usize = 16;
+
+    #[inline]
+    fn gray_of(px: &[u8]) -> u8 {
+        ((px[0] as u16 * 3 + px[1] as u16 * 4 + px[2] as u16) >> 3) as u8
+    }
+
+    /// Fill `out` with pair-blurred, column-subsampled grayscale samples from
+    /// `buf` starting at row `y0`, and return the strip's total absolute
+    /// deviation from its mean (`0` when flat).
+    fn sample_strip(buf: &[u8], width: usize, y0: usize, pairs: usize, ncols: usize, out: &mut [u8]) -> i64 {
+        for (k, row) in out.chunks_exact_mut(ncols).enumerate() {
+            let r0 = (y0 + k * 2) * width;
+            let r1 = (y0 + k * 2 + 1) * width;
+            for (c, slot) in row.iter_mut().enumerate() {
+                let col = c * COL_STEP;
+                let g0 = gray_of(&buf[(r0 + col) * 4..]) as u16;
+                let g1 = gray_of(&buf[(r1 + col) * 4..]) as u16;
+                *slot = ((g0 + g1) >> 1) as u8;
+            }
+        }
+        let samples = (pairs * ncols) as i64;
+        let sum: i64 = out.iter().map(|&v| v as i64).sum();
+        let mean = sum / samples;
+        let dev: i64 = out.iter().map(|&v| (v as i64 - mean).abs()).sum();
+        if dev * 2 < samples * FLAT_DEV_2X {
+            0
+        } else {
+            dev
+        }
+    }
+
+    /// SAD between `strip_px` and `frame_blur` starting at row `s`, aborting
+    /// early once `sad >= limit`.
+    fn strip_sad(strip_px: &[u8], frame_blur: &[u8], s: usize, ncols: usize, limit: i64) -> i64 {
+        let mut sad = 0i64;
+        for (k, srow) in strip_px.chunks_exact(ncols).enumerate() {
+            let base = (s + k * 2) * ncols;
+            let frow = &frame_blur[base..base + ncols];
+            let row_sad: u32 = frow
+                .iter()
+                .zip(srow.iter())
+                .map(|(&f, &r)| f.abs_diff(r) as u32)
+                .sum();
+            sad += row_sad as i64;
+            if sad >= limit {
+                break;
+            }
+        }
+        sad
+    }
 
     /// Where does `frame` continue `stitched`?
     ///
@@ -116,12 +169,11 @@ pub mod stitch {
     ///   by one row everywhere. Rows are therefore compared in pairs
     ///   (vertically box-blurred), with the blur grid moving with each
     ///   candidate so the search keeps 1 px granularity.
-    /// * The canvas's bottom rows are often *solid padding* — list rows and
-    ///   headings carry a text band and then rows of plain background, and a
-    ///   solid strip would match anywhere. The strip therefore starts at the
-    ///   canvas bottom and walks upward until it contains texture, and the
-    ///   offset maths generalizes to a strip anchored at `y0` instead of the
-    ///   exact bottom.
+    /// * The canvas's bottom rows are often *solid padding* or a fixed/repeated
+    ///   UI band. The strip therefore starts at the canvas bottom and walks
+    ///   upward until it finds a textured anchor whose candidates pass
+    ///   two-strip verification, rather than giving up on the first flat or
+    ///   aliasing band.
 
     /// `scroll_offset_scored` plus the best candidate's mean difference, for
     /// diagnostics: a value near the gate means "almost matched", a huge one
@@ -146,13 +198,6 @@ pub mod stitch {
         }
         let pairs = strip / 2;
         let ncols = (width + COL_STEP - 1) / COL_STEP;
-        let gray = |px: &[u8]| -> u8 { ((px[0] as u16 * 3 + px[1] as u16 * 4 + px[2] as u16) >> 3) as u8 };
-        // A pair-blurred sample: the average of rows `row` and `row + 1`.
-        let blurred = |buf: &[u8], row: usize, col: usize| -> u8 {
-            let g0 = gray(&buf[(row * width + col) * 4..]) as u16;
-            let g1 = gray(&buf[((row + 1) * width + col) * 4..]) as u16;
-            ((g0 + g1) >> 1) as u8
-        };
         let samples = (pairs * ncols) as i64;
         let gate = MEAN_DIFF_MAX * samples;
 
@@ -162,13 +207,13 @@ pub mod stitch {
         let mut frame_blur = vec![0u8; (frame_h - 1) * ncols];
         let mut prev_gray = vec![0u8; ncols];
         for (c, slot) in prev_gray.iter_mut().enumerate() {
-            *slot = gray(&frame[c * COL_STEP * 4..]);
+            *slot = gray_of(&frame[c * COL_STEP * 4..]);
         }
         for r in 0..(frame_h - 1) {
             let next_row = (r + 1) * width;
             let dst = &mut frame_blur[r * ncols..(r + 1) * ncols];
             for (c, (prev, out)) in prev_gray.iter_mut().zip(dst.iter_mut()).enumerate() {
-                let g = gray(&frame[(next_row + c * COL_STEP) * 4..]);
+                let g = gray_of(&frame[(next_row + c * COL_STEP) * 4..]);
                 *out = ((*prev as u16 + g as u16) >> 1) as u8;
                 *prev = g;
             }
@@ -176,111 +221,106 @@ pub mod stitch {
 
         // Reusable strip buffers across anchor walks.
         let mut strip_px = vec![0u8; pairs * ncols];
-        let mut verify_px = Vec::new();
+        let mut verify_px = vec![0u8; pairs * ncols];
+        let mut candidates: Vec<(i64, usize)> = Vec::new();
 
-        // Walk the strip anchor up from the bottom until it holds texture.
+        // Walk the strip anchor up from the bottom until it holds texture and
+        // passes unambiguous two-strip verification.
         let mut best_overall = f64::INFINITY;
+        let mut fallback_ambiguous: Option<(i64, usize, f64)> = None;
+        let mut verified_matches: Vec<(i64, usize, i64)> = Vec::new();
         let mut y0 = stitched_h.saturating_sub(strip);
-        let floor = stitched_h.saturating_sub(WALK_LIMIT).min(y0);
+        let max_walk = frame_h.saturating_sub(strip + 32).clamp(WALK_MIN, WALK_MAX);
+        let floor = stitched_h.saturating_sub(max_walk).min(y0);
         loop {
-            // The strip at anchor `y0`, pair-blurred, downsampled to columns.
-            for (k, row) in strip_px.chunks_exact_mut(ncols).enumerate() {
-                let base = y0 + k * 2;
-                for (c, slot) in row.iter_mut().enumerate() {
-                    *slot = blurred(stitched, base, c * COL_STEP);
-                }
-            }
-            // A featureless strip (a UI row's padding) matches anywhere.
-            let sum: i64 = strip_px.iter().map(|&v| v as i64).sum();
-            let mean = sum / samples;
-            let flat = strip_px.iter().all(|&v| (v as i64 - mean).abs() < FLAT_DIFF);
+            let dev = sample_strip(stitched, width, y0, pairs, ncols, &mut strip_px);
+            if dev > 0 {
+                // Require the match error to be strictly smaller than matching
+                // a flat solid strip (`sad ≈ dev`), so a sparse border or single
+                // line of text never passes against blank background.
+                let effective_gate = gate.min((dev * 2) / 3);
+                if effective_gate > 0 {
+                    candidates.clear();
+                    for s in 0..=(frame_h.saturating_sub(strip)) {
+                        // d == 0 ("frame is the canvas's continuation, nothing
+                        // new") must stay a candidate: the caller filters it,
+                        // and excluding it here would let periodic content win
+                        // with a wrong, non-zero offset on identical frames.
+                        let Some(d) = y0.checked_sub(s) else { continue };
+                        let sad = strip_sad(&strip_px, &frame_blur, s, ncols, effective_gate);
+                        if sad < effective_gate {
+                            candidates.push((sad, d));
+                        }
+                    }
+                    if !candidates.is_empty() {
+                        candidates.sort_unstable();
+                        best_overall = best_overall.min(candidates[0].0 as f64 / samples as f64);
+                        let unique_near_tie = candidates.iter().all(|&(sad, d)| {
+                            d.abs_diff(candidates[0].1) <= 4 || sad > candidates[0].0 + samples
+                        });
 
-            let mut best_sad = i64::MAX;
-            let mut best: Option<usize> = None;
-            if !flat {
-                // Locate the strip in the frame. Candidates walk every
-                // original row; the blur grid moves with the candidate, so a
-                // pair at candidate `s` covers frame rows `s + 2k .. s + 2k + 2`.
-                // `s` aligning with anchor `y0` means the content scrolled
-                // `y0 - s` pixels (which must be positive to add anything).
-                for s in 0..=(frame_h.saturating_sub(strip)) {
-                    // d == 0 ("frame is the canvas's continuation, nothing
-                    // new") must stay a candidate: the caller filters it, and
-                    // excluding it here would let periodic content win with a
-                    // wrong, non-zero offset on identical frames.
-                    let Some(d) = y0.checked_sub(s) else { continue };
-                    let limit = best_sad.min(gate);
-                    let mut sad = 0i64;
-                    for (k, srow) in strip_px.chunks_exact(ncols).enumerate() {
-                        let base = (s + k * 2) * ncols;
-                        let frow = &frame_blur[base..base + ncols];
-                        let row_sad: u32 = frow
-                            .iter()
-                            .zip(srow.iter())
-                            .map(|(&f, &r)| f.abs_diff(r) as u32)
-                            .sum();
-                        sad += row_sad as i64;
-                        // Already worse than the best candidate or beyond the
-                        // gate: no point scanning the rest of this candidate.
-                        if sad >= limit {
-                            break;
+                        verified_matches.clear();
+                        for &(sad, d) in candidates.iter().take(MAX_VERIFY_CANDIDATES) {
+                            let s = y0 - d;
+                            // Pick a verification anchor: prefer one UI row
+                            // above, falling back to below (when `y0` walked
+                            // up) or the farthest non-overlapping strip above.
+                            let verify_pair = if s >= VERIFY_OFFSET && y0 >= VERIFY_OFFSET {
+                                Some((y0 - VERIFY_OFFSET, s - VERIFY_OFFSET))
+                            } else if y0 + VERIFY_OFFSET + strip <= stitched_h
+                                && s + VERIFY_OFFSET + strip <= frame_h
+                            {
+                                Some((y0 + VERIFY_OFFSET, s + VERIFY_OFFSET))
+                            } else {
+                                let span = s.min(y0);
+                                (span >= strip).then_some((y0 - span, s - span))
+                            };
+                            let verify_sad = match verify_pair {
+                                Some((y0v, sv)) => {
+                                    let vdev = sample_strip(stitched, width, y0v, pairs, ncols, &mut verify_px);
+                                    if vdev == 0 {
+                                        // Verification strip is flat: safe only
+                                        // if the primary match has no near-ties.
+                                        unique_near_tie.then_some(0)
+                                    } else {
+                                        let vgate = gate.min((vdev * 2) / 3);
+                                        if vgate > 0 {
+                                            let vsad = strip_sad(&verify_px, &frame_blur, sv, ncols, vgate);
+                                            (vsad < vgate).then_some(vsad)
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                }
+                                None => unique_near_tie.then_some(0),
+                            };
+                            if let Some(vsad) = verify_sad {
+                                verified_matches.push((sad + vsad, d, sad));
+                            }
                         }
-                    }
-                    if sad < best_sad {
-                        best_sad = sad;
-                        best = Some(d);
+
+                        if !verified_matches.is_empty() {
+                            verified_matches.sort_unstable();
+                            let (best_tot, best_d, best_sad) = verified_matches[0];
+                            let score = best_sad as f64 / samples as f64;
+                            let ambiguous = verified_matches.iter().any(|&(tot, d, _)| {
+                                d.abs_diff(best_d) > 4 && tot <= best_tot + samples
+                            });
+                            if !ambiguous {
+                                return (Some(best_d), score);
+                            }
+                            if fallback_ambiguous.map_or(true, |(prev_tot, _, _)| best_tot < prev_tot) {
+                                fallback_ambiguous = Some((best_tot, best_d, score));
+                            }
+                        }
                     }
                 }
-            }
-            if best_sad < i64::MAX {
-                best_overall = best_overall.min(best_sad as f64 / samples as f64);
-            }
-            if best_sad < gate {
-                // Two-strip verification: a second anchor one UI row above
-                // must agree on the same offset. UI content is quasi-periodic
-                // (identical list rows, striped backgrounds), and appending on
-                // an aliasing match is exactly what reads as a "deformed"
-                // long screenshot — so a failed cross-check drops the frame.
-                let Some(d) = best else { return (None, best_overall) };
-                let s = y0 - d;
-                let verified = s < VERIFY_OFFSET || {
-                    let y0v = y0 - VERIFY_OFFSET;
-                    let sv = s - VERIFY_OFFSET;
-                    verify_px.resize(pairs * ncols, 0);
-                    for (k, row) in verify_px.chunks_exact_mut(ncols).enumerate() {
-                        let base = y0v + k * 2;
-                        for (c, slot) in row.iter_mut().enumerate() {
-                            *slot = blurred(stitched, base, c * COL_STEP);
-                        }
-                    }
-                    let vsum: i64 = verify_px.iter().map(|&v| v as i64).sum();
-                    let vmean = vsum / samples;
-                    let vflat = verify_px.iter().all(|&v| (v as i64 - vmean).abs() < FLAT_DIFF);
-                    if vflat {
-                        true // nothing to check against; accept the primary
-                    } else {
-                        let mut vsad = 0i64;
-                        for (k, vrow) in verify_px.chunks_exact(ncols).enumerate() {
-                            let base = (sv + k * 2) * ncols;
-                            let frow = &frame_blur[base..base + ncols];
-                            let row_sad: u32 = frow
-                                .iter()
-                                .zip(vrow.iter())
-                                .map(|(&f, &r)| f.abs_diff(r) as u32)
-                                .sum();
-                            vsad += row_sad as i64;
-                        }
-                        vsad < gate
-                    }
-                };
-                if verified {
-                    return (best, best_sad as f64 / samples as f64);
-                }
-                // Aliasing match: stop, don't trust anything at this anchor.
-                return (None, best_sad as f64 / samples as f64);
             }
             if y0 <= floor {
-                return (None, best_overall);
+                return match fallback_ambiguous {
+                    Some((_, d, score)) => (Some(d), score),
+                    None => (None, best_overall),
+                };
             }
             y0 = y0.saturating_sub(WALK_STEP).max(floor);
         }
@@ -474,6 +514,64 @@ pub mod stitch {
             assert_eq!(at(H, 3), &page(3, H));
             assert_eq!(at(H + d - 1, 0), &page(0, H + d - 1));
         }
+
+        #[test]
+        fn deep_flat_bottom_over_400px_walks_up_on_tall_frame() {
+            let w = 120;
+            let h = 1000;
+            let page = |x: usize, y: usize| -> [u8; 4] {
+                if y >= 500 {
+                    [250, 250, 250, 255]
+                } else {
+                    let v = |k: usize| ((x * 31 + y * 17 + k * 57) % 251) as u8;
+                    [v(0), v(1), v(2), 255]
+                }
+            };
+            let render = |off: usize| {
+                let mut out = Vec::with_capacity(w * h * 4);
+                for y in off..off + h {
+                    for x in 0..w {
+                        out.extend_from_slice(&page(x, y));
+                    }
+                }
+                out
+            };
+            let stitched = render(0);
+            let frame = render(200);
+            assert_eq!(scroll_offset(&stitched, h, &frame, h, w), Some(200));
+        }
+
+        #[test]
+        fn sparse_dividers_and_repeated_rows_do_not_abort_matching() {
+            let w = 160;
+            let h = 900;
+            let d = 240;
+            // Unique content in 0..550, then blank padding with identical
+            // 2 px gray dividers every 80 px (so bottom anchors match at
+            // multiple offsets and must verify or walk up to real content).
+            let page = |x: usize, y: usize| -> [u8; 4] {
+                if y < 550 {
+                    let v = |k: usize| ((x * 29 + y * 19 + k * 53) % 251) as u8;
+                    [v(0), v(1), v(2), 255]
+                } else if y % 80 < 2 {
+                    [160, 160, 160, 255]
+                } else {
+                    [250, 250, 250, 255]
+                }
+            };
+            let render = |off: usize| {
+                let mut out = Vec::with_capacity(w * h * 4);
+                for y in off..off + h {
+                    for x in 0..w {
+                        out.extend_from_slice(&page(x, y));
+                    }
+                }
+                out
+            };
+            let stitched = render(0);
+            let frame = render(d);
+            assert_eq!(scroll_offset(&stitched, h, &frame, h, w), Some(d));
+        }
     }
 }
 
@@ -498,9 +596,6 @@ pub struct Job {
     /// Last time the canvas grew (ms epoch, `util::now_ms`).
     pub last_growth: AtomicU64,
     pub image: Mutex<Stitched>,
-    /// The previous captured frame, for the settle check: mid-gesture frames
-    /// move every tick, so only a repeated frame is worth matching.
-    pub last_frame: Mutex<Option<PixelBuf>>,
     /// The downscaled preview rendered so far — new canvas rows are appended
     /// incrementally instead of rescaling the whole (potentially huge) image
     /// on every stitch.
@@ -578,7 +673,6 @@ pub fn start(
             height: region_px.h as usize,
             rgba: first,
         }),
-        last_frame: Mutex::new(None),
         preview: Mutex::new(PreviewCache::default()),
         last_emit: AtomicU64::new(0),
         debug_dir: std::env::var_os("CUTING_SCROLL_DEBUG").map(std::path::PathBuf::from),
@@ -589,18 +683,24 @@ pub fn start(
     });
     *lock(&app.state::<AppState>().scroll) = Some(job.clone());
 
-    // Windows go up on the main thread; the first progress event doubles as
-    // the "session started" signal for the panel.
+    // Windows go up on the main thread; send their window numbers back to the
+    // capture thread so ScreenCaptureKit always excludes them from tick 1.
+    let (win_tx, win_rx) = std::sync::mpsc::channel();
     let handle = app.clone();
     let for_windows = job.clone();
     let _ = app.run_on_main_thread(move || {
-        if let Err(e) = ensure_windows(&handle, &for_windows.region, &for_windows.monitor.rect) {
-            clog!("scroll windows: {e}");
-        }
-        emit_progress(&handle, &for_windows);
+        let ids = match ensure_windows(&handle, &for_windows.region, &for_windows.monitor.rect) {
+            Ok(ids) => ids,
+            Err(e) => {
+                clog!("scroll windows: {e}");
+                Vec::new()
+            }
+        };
+        let _ = win_tx.send(ids);
+        emit_progress(&handle, &for_windows, true);
     });
     clog!("scroll capture started: region {:?} px on display {}", job.region_px, job.monitor.id);
-    spawn_loop(app.clone(), job);
+    spawn_loop(app.clone(), job, win_rx);
     Ok(())
 }
 
@@ -735,11 +835,76 @@ fn teardown(app: &AppHandle) {
     });
 }
 
+/// Match `frame` against the current canvas and (when `dump_debug` is true)
+/// capture the canvas's bottom strip for offline debugging.
+fn match_frame(job: &Job, frame: &[u8], w: usize, frame_h: usize, dump_debug: bool) -> (Option<usize>, f64, usize) {
+    let image = lock(&job.image);
+    let height = image.height;
+    let (found, best_mean) = stitch::scroll_offset_scored(&image.rgba, height, frame, frame_h, w);
+    let strip_rows = 24.min(height);
+    let mut strip = Vec::new();
+    if dump_debug && job.debug_dir.is_some() {
+        clog!(
+            "scroll: settle match: best mean diff {best_mean:.2} (gate 10.00), d = {found:?}, height {height}"
+        );
+        strip = Vec::with_capacity(w * strip_rows * 4);
+        for row in (height - strip_rows)..height {
+            let src = row * w * 4;
+            strip.extend_from_slice(&image.rgba[src..src + w * 4]);
+        }
+    }
+    drop(image);
+    if dump_debug {
+        dump_debug_frame(job, frame, &strip, w, frame_h, strip_rows);
+    }
+    (found, best_mean, height)
+}
+
+/// Append `frame` at `offset` onto `job.image` and notify listeners. Returns
+/// `true` if the canvas reached `MAX_HEIGHT_PX` and triggered auto-save.
+fn commit_frame(app: &AppHandle, job: &Job, frame: &[u8], frame_h: usize, offset: usize, force_emit: bool) -> bool {
+    let mut image = lock(&job.image);
+    if offset == 0 || offset + frame_h <= image.height {
+        return false;
+    }
+    let old_h = image.height;
+    image.append(frame, frame_h, offset);
+    let height = image.height;
+    let new_rows = height - old_h;
+    drop(image);
+    job.frames.fetch_add(1, Ordering::Relaxed);
+    job.last_growth.store(now_ms() as u64, Ordering::Relaxed);
+    clog!("scroll: +{new_rows} px → {height} px");
+    emit_progress(app, job, force_emit);
+    if height >= MAX_HEIGHT_PX {
+        clog!("scroll capture hit the {MAX_HEIGHT_PX}px cap, saving");
+        job.stop.store(true, Ordering::Relaxed);
+        let handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Err(e) = save(&handle).await {
+                clog!("scroll auto-save failed: {e}");
+            }
+        });
+        return true;
+    }
+    false
+}
+
+/// Bridge state kept during continuous scrolling: holds the latest moving
+/// frame that still overlapped `stitched` cleanly, so a fast gesture that
+/// outruns one frame height before settling doesn't strand the canvas.
+struct BridgeFrame {
+    frame: Arc<PixelBuf>,
+    offset: usize,
+    new_rows: usize,
+    stall_ticks: u32,
+}
+
 /// The capture loop: watch the region, stitch whatever is new, report. Runs on
 /// its own thread because every ScreenCaptureKit call blocks — and because
 /// that thread owns the cached `RegionCapturer` (its Objective-C objects are
 /// not `Send`).
-fn spawn_loop(app: AppHandle, job: Arc<Job>) {
+fn spawn_loop(app: AppHandle, job: Arc<Job>, win_rx: std::sync::mpsc::Receiver<Vec<u32>>) {
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     // Published before the thread starts, so `stop` can wait on it without a
     // race.
@@ -747,16 +912,17 @@ fn spawn_loop(app: AppHandle, job: Arc<Job>) {
     std::thread::spawn(move || {
         let mut misses = 0u32;
         let mut ticks = 0u32;
-        let mut exclude: Vec<u32> = Vec::new();
+        let mut exclude: Option<Vec<u32>> = None;
         // ScreenCaptureKit state is expensive: enumerate shareable content,
         // build the filter and configuration exactly once per session.
         let mut capturer: Option<capture::RegionCapturer> = None;
         let mut full_fallback = false;
         let mut validated = false;
         // True once the current static screen has already been matched against
-        // the canvas — avoids cloning frames and rescanning every 150 ms while
-        // the user pauses scrolling.
+        // the canvas — avoids rescanning every 150 ms while the user pauses.
         let mut matched_anchor = false;
+        let mut last_frame: Option<Arc<PixelBuf>> = None;
+        let mut bridge: Option<BridgeFrame> = None;
         while !job.stop.load(Ordering::Relaxed) {
             std::thread::sleep(TICK);
             if job.stop.load(Ordering::Relaxed) {
@@ -770,13 +936,13 @@ fn spawn_loop(app: AppHandle, job: Arc<Job>) {
                 frame_result = Ok((tw, th, PixelBuf::from_slice(data)));
             } else {
                 if capturer.is_none() {
-                    // Read live outline/panel window IDs after `ensure_windows`
-                    // has had a chance to create them on the main thread.
-                    exclude = exclude_window_ids(&app);
+                    let ex = exclude.get_or_insert_with(|| {
+                        win_rx.recv_timeout(Duration::from_secs(2)).unwrap_or_default()
+                    });
                     let built = if full_fallback {
-                        capture::RegionCapturer::new_full(&job.monitor, &job.region_px)
+                        capture::RegionCapturer::new_full(&job.monitor, &job.region_px, ex)
                     } else {
-                        capture::RegionCapturer::new_region(&job.monitor, &job.region_px, &exclude)
+                        capture::RegionCapturer::new_region(&job.monitor, &job.region_px, ex)
                     };
                     match built {
                         Ok(c) => capturer = Some(c),
@@ -791,20 +957,20 @@ fn spawn_loop(app: AppHandle, job: Arc<Job>) {
                 Ok((mut w, mut frame_h, mut frame)) => {
                     misses = 0;
                     // Sanity check once per session: the region captured via
-                    // `sourceRect` must agree with a plain full-display
-                    // capture cropped to the region. If the shortcut's rect
-                    // semantics don't match ours, switch to full captures
-                    // before any wrong pixels reach the stitcher. (Skipped in
-                    // playback mode: there is no real screen to compare.)
+                    // `sourceRect` must agree with a full-display capture
+                    // cropped to the region (with the same excluded windows).
+                    // If the shortcut's rect semantics don't match ours, keep
+                    // the full capturer before wrong pixels reach the stitcher.
                     if !validated && job.test_frames.is_none() {
                         validated = true;
-                        clog!("scroll: excluding {} own window(s) from capture", exclude.len());
-                        if let Ok((fw, fh, full)) = capture::capture_full_region_rgba(&job.monitor, &job.region_px) {
-                            if sampled_diff_fraction(&frame, &full) > 0.05 {
-                                clog!("scroll: sourceRect capture disagrees with the full capture; falling back");
-                                full_fallback = true;
-                                if let Ok(c) = capture::RegionCapturer::new_full(&job.monitor, &job.region_px) {
-                                    capturer = Some(c);
+                        let ex = exclude.as_deref().unwrap_or(&[]);
+                        clog!("scroll: excluding {} own window(s) from capture", ex.len());
+                        if let Ok(full_capturer) = capture::RegionCapturer::new_full(&job.monitor, &job.region_px, ex) {
+                            if let Ok((fw, fh, full)) = full_capturer.capture() {
+                                if sampled_diff_fraction(&frame, &full) > 0.05 {
+                                    clog!("scroll: sourceRect capture disagrees with the full capture; falling back");
+                                    full_fallback = true;
+                                    capturer = Some(full_capturer);
                                     frame = full;
                                     w = fw;
                                     frame_h = fh;
@@ -812,21 +978,17 @@ fn spawn_loop(app: AppHandle, job: Arc<Job>) {
                             }
                         }
                     }
-                    // Only stitch once scrolling has settled: mid-gesture
-                    // frames are interpolated at fractional offsets that even
-                    // the blurred comparison can't align. Two near-identical
-                    // consecutive frames are the trigger (a small allowance
-                    // keeps blinking cursors and idle animations from
-                    // postponing the stitch forever).
-                    let (settled, diff_frac) = {
-                        let last = lock(&job.last_frame);
-                        match last.as_ref() {
-                            Some(prev) => {
-                                let f = sampled_diff_fraction(prev, &frame);
-                                (f <= 0.002, f)
-                            }
-                            None => (false, 1.0),
+                    let frame = Arc::new(frame);
+                    // Prefer matching once scrolling settles (crispest pixels),
+                    // while tracking mid-gesture frames so continuous scrolls
+                    // commit before losing overlap and subtle UI animations
+                    // (blinking cursors, spinners) don't block stitching.
+                    let (settled, diff_frac) = match last_frame.as_ref() {
+                        Some(prev) => {
+                            let f = sampled_diff_fraction(prev, &frame);
+                            (f <= 0.002, f)
                         }
+                        None => (false, 1.0),
                     };
                     ticks += 1;
                     if ticks % 10 == 0 {
@@ -838,69 +1000,66 @@ fn spawn_loop(app: AppHandle, job: Arc<Job>) {
                         let strip_rows = 24.min(job.image.lock().map(|i| i.height).unwrap_or(0));
                         dump_debug_frame(&job, &frame, &[0u8; 0], w, frame_h, strip_rows);
                     }
+                    let mut hit_cap = false;
                     if !settled {
                         matched_anchor = false;
-                        *lock(&job.last_frame) = Some(frame);
-                    } else if !matched_anchor {
-                        // Match and extract the debug strip under the lock,
-                        // then release it: the dump helper writes files and
-                        // must never re-lock (it would self-deadlock).
-                        let debug = job.debug_dir.is_some();
-                        let (found, strip, strip_rows) = {
-                            let image = lock(&job.image);
-                            let (found, best_mean) =
-                                stitch::scroll_offset_scored(&image.rgba, image.height, &frame, frame_h, w);
-                            if debug {
-                                clog!(
-                                    "scroll: settle match: best mean diff {best_mean:.2} (gate 10.00), d = {found:?}, height {}",
-                                    image.height
-                                );
-                            }
-                            let strip_rows = 24.min(image.height);
-                            let mut strip = Vec::new();
-                            if debug {
-                                strip = Vec::with_capacity(w * strip_rows * 4);
-                                for row in (image.height - strip_rows)..image.height {
-                                    let src = row * w * 4;
-                                    strip.extend_from_slice(&image.rgba[src..src + w * 4]);
+                        let (mut found, _, mut stitched_h) = match_frame(&job, &frame, w, frame_h, false);
+                        if found.is_none() {
+                            if let Some(b) = bridge.take() {
+                                hit_cap = commit_frame(&app, &job, &b.frame, frame_h, b.offset, false);
+                                if !hit_cap {
+                                    (found, _, stitched_h) = match_frame(&job, &frame, w, frame_h, false);
                                 }
                             }
-                            (found, strip, strip_rows)
-                        };
-                        dump_debug_frame(&job, &frame, &strip, w, frame_h, strip_rows);
-                        let mut hit_cap = false;
-                        {
-                            let mut image = lock(&job.image);
+                        }
+                        if !hit_cap {
                             if let Some(offset) = found {
-                                if offset > 0 && offset + frame_h > image.height {
-                                    let old_h = image.height;
-                                    image.append(&frame, frame_h, offset);
-                                    let height = image.height;
-                                    let new_rows = height - old_h;
-                                    drop(image);
-                                    job.frames.fetch_add(1, Ordering::Relaxed);
-                                    job.last_growth.store(now_ms() as u64, Ordering::Relaxed);
-                                    clog!("scroll: +{new_rows} px → {height} px");
-                                    emit_progress(&app, &job);
-                                    if height >= MAX_HEIGHT_PX {
-                                        clog!("scroll capture hit the {MAX_HEIGHT_PX}px cap, saving");
-                                        job.stop.store(true, Ordering::Relaxed);
-                                        let handle = app.clone();
-                                        tauri::async_runtime::spawn(async move {
-                                            if let Err(e) = save(&handle).await {
-                                                clog!("scroll auto-save failed: {e}");
-                                            }
+                                if offset > 0 && offset + frame_h > stitched_h {
+                                    let new_rows = offset + frame_h - stitched_h;
+                                    let stall = match &bridge {
+                                        Some(prev) if prev.new_rows.abs_diff(new_rows) <= 2 => prev.stall_ticks + 1,
+                                        _ => 1,
+                                    };
+                                    if new_rows >= (frame_h * 2) / 5 || stall >= 4 {
+                                        hit_cap = commit_frame(&app, &job, &frame, frame_h, offset, stall >= 4);
+                                        bridge = None;
+                                    } else {
+                                        bridge = Some(BridgeFrame {
+                                            frame: frame.clone(),
+                                            offset,
+                                            new_rows,
+                                            stall_ticks: stall,
                                         });
-                                        hit_cap = true;
                                     }
+                                } else {
+                                    bridge = None;
+                                }
+                            }
+                        }
+                        last_frame = Some(frame);
+                    } else if !matched_anchor {
+                        let (mut found, _, mut stitched_h) = match_frame(&job, &frame, w, frame_h, true);
+                        if found.is_none() {
+                            if let Some(b) = bridge.take() {
+                                hit_cap = commit_frame(&app, &job, &b.frame, frame_h, b.offset, false);
+                                if !hit_cap {
+                                    (found, _, stitched_h) = match_frame(&job, &frame, w, frame_h, true);
+                                }
+                            }
+                        }
+                        bridge = None;
+                        if !hit_cap {
+                            if let Some(offset) = found {
+                                if offset > 0 && offset + frame_h > stitched_h {
+                                    hit_cap = commit_frame(&app, &job, &frame, frame_h, offset, true);
                                 }
                             }
                         }
                         matched_anchor = true;
-                        *lock(&job.last_frame) = Some(frame);
-                        if hit_cap {
-                            break;
-                        }
+                        last_frame = Some(frame);
+                    }
+                    if hit_cap {
+                        break;
                     }
                 }
                 Err(e) => {
@@ -979,17 +1138,6 @@ fn dump_debug_frame(job: &Job, frame: &[u8], strip: &[u8], w: usize, frame_h: us
     if !strip.is_empty() {
         write(format!("dump{n}-strip.png"), strip, strip_h);
     }
-}
-
-/// Our own floating windows (outline border, control panel) must never appear
-/// in the captured region, so the filter excludes them by window id.
-fn exclude_window_ids(app: &AppHandle) -> Vec<u32> {
-    [OUTLINE_LABEL, PANEL_LABEL]
-        .iter()
-        .filter_map(|label| app.get_webview_window(label))
-        .filter_map(|window| crate::overlay::ns_window(&window))
-        .map(|ns| ns.windowNumber() as u32)
-        .collect()
 }
 
 #[derive(Clone, Serialize)]
@@ -1081,12 +1229,12 @@ fn append_scaled_rows(
     }
 }
 
-fn emit_progress(app: &AppHandle, job: &Job) {
+fn emit_progress(app: &AppHandle, job: &Job, force: bool) {
     // Throttle: scrolling fast produces many small appends; the panel needs
-    // ~2 updates per second, not one per stitch.
+    // ~2–3 updates per second, while settled commits always flush immediately.
     let now = now_ms() as u64;
     let last = job.last_emit.load(Ordering::Relaxed);
-    if last != 0 && now - last < PREVIEW_THROTTLE_MS {
+    if !force && last != 0 && now - last < PREVIEW_THROTTLE_MS {
         return;
     }
     job.last_emit.store(now, Ordering::Relaxed);
@@ -1199,8 +1347,9 @@ pub(crate) fn ensure_driver_window(app: &AppHandle, rect: &Rect) -> Result<Webvi
     Ok(window)
 }
 
-fn ensure_windows(app: &AppHandle, region: &Rect, monitor_rect: &Rect) -> Result<(), String> {
+fn ensure_windows(app: &AppHandle, region: &Rect, monitor_rect: &Rect) -> Result<Vec<u32>, String> {
     MainThreadMarker::new().ok_or("ensure_windows must run on the main thread")?;
+    let mut ids = Vec::with_capacity(2);
     let outline = ensure_window(app, OUTLINE_LABEL)?;
     if let Some(ns) = crate::overlay::ns_window(&outline) {
         configure(&ns, true, false);
@@ -1212,6 +1361,7 @@ fn ensure_windows(app: &AppHandle, region: &Rect, monitor_rect: &Rect) -> Result
         let ring = Rect::new(region.x - 6.0, region.y - 6.0, region.w + 12.0, region.h + 12.0);
         ns.setFrame_display(crate::overlay::to_ns_rect(&ring), false);
         ns.orderFrontRegardless();
+        ids.push(ns.windowNumber() as u32);
     }
     let panel = ensure_window(app, PANEL_LABEL)?;
     if let Some(ns) = crate::overlay::ns_window(&panel) {
@@ -1222,8 +1372,9 @@ fn ensure_windows(app: &AppHandle, region: &Rect, monitor_rect: &Rect) -> Result
         // The panel takes the keys (Enter saves, Esc cancels). Scrolling stays
         // positional on macOS, so this never steals it from the target app.
         ns.makeKeyWindow();
+        ids.push(ns.windowNumber() as u32);
     }
-    Ok(())
+    Ok(ids)
 }
 
 #[cfg(test)]

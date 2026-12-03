@@ -336,28 +336,6 @@ fn excluded_windows(content: &SCShareableContent, exclude_ids: &[u32]) -> Retain
     NSArray::from_slice(&refs)
 }
 
-fn capture_display(
-    display: &SCDisplay,
-    monitor: &MonitorInfo,
-    excluded: &NSArray<SCWindow>,
-) -> Result<CFRetained<CGImage>, String> {
-    // SAFETY: `alloc` is paired with `init`; both objects outlive the call.
-    let filter = unsafe {
-        SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), display, excluded)
-    };
-    // SAFETY: `new` is a plain Objective-C class method on a non-main-thread-only class.
-    let config = unsafe { SCStreamConfiguration::new() };
-    // Width/height are the output size in pixels. Asking for the native
-    // framebuffer keeps Retina sharpness (`scalesToFit = false` never upscales).
-    // SAFETY: plain setters on a freshly created object; the static is a live constant.
-    unsafe {
-        config.setWidth(monitor.pixel_width.max(1) as usize);
-        config.setHeight(monitor.pixel_height.max(1) as usize);
-        configure_capture(&config);
-    }
-    shot(&filter, &config)
-}
-
 /// The configuration shared by every capture: cursor-free, sRGB, opaque, best
 /// resolution. Width/height (and the region) are set by the caller.
 fn configure_capture(config: &SCStreamConfiguration) {
@@ -427,30 +405,7 @@ impl RegionCapturer {
             (0..displays.count()).map(|i| displays.objectAtIndex(i)).find(|d| d.displayID() == monitor.id)
         }
         .ok_or_else(|| format!("显示器 {} 不可截取", monitor.id))?;
-        // SAFETY: plain getter on `content`.
-        let windows = unsafe { content.windows() };
-        let excluded: Retained<NSArray<SCWindow>> = if exclude.is_empty() {
-            NSArray::new()
-        } else {
-            let mut picked: Vec<Retained<SCWindow>> = Vec::new();
-            // SAFETY: plain getters on `content`.
-            for i in 0..windows.count() {
-                // SAFETY: plain getters on a window from `content`.
-                let window = unsafe {
-                    let window = windows.objectAtIndex(i);
-                    if exclude.contains(&window.windowID()) {
-                        Some(window)
-                    } else {
-                        None
-                    }
-                };
-                if let Some(window) = window {
-                    picked.push(window);
-                }
-            }
-            let refs: Vec<&SCWindow> = picked.iter().map(|w| &**w).collect();
-            NSArray::from_slice(&refs)
-        };
+        let excluded = excluded_windows(&content, exclude);
         // SAFETY: `alloc` is paired with `init`; both objects outlive the call.
         let filter = unsafe {
             SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &display, &excluded)
@@ -484,10 +439,11 @@ impl RegionCapturer {
         Ok(Self { region: *region, full: false, filter, config })
     }
 
-    /// Whole-display capture cropped to `region`. Slower per tick, but its
-    /// geometry matches the frozen frames exactly.
-    pub fn new_full(monitor: &MonitorInfo, region: &IRect) -> Result<Self, String> {
-        let (_display, filter) = Self::build(monitor, &[])?;
+    /// Whole-display capture cropped to `region`, excluding our own floating
+    /// windows. Slower per tick, but its geometry matches the frozen frames
+    /// exactly.
+    pub fn new_full(monitor: &MonitorInfo, region: &IRect, exclude: &[u32]) -> Result<Self, String> {
+        let (_display, filter) = Self::build(monitor, exclude)?;
         // SAFETY: `new` is a plain Objective-C class method.
         let config = unsafe { SCStreamConfiguration::new() };
         // SAFETY: plain setters on a freshly created object.
@@ -520,19 +476,6 @@ impl RegionCapturer {
             }
         })
     }
-}
-
-/// Capture the whole display and crop `region` (display-local physical
-/// pixels) out of it — a one-shot helper for the scroll session's sourceRect
-/// sanity check. The steady-state loop uses [`RegionCapturer`].
-///
-/// Must run off the main thread: it blocks while ScreenCaptureKit calls back.
-pub fn capture_full_region_rgba(monitor: &MonitorInfo, region: &IRect) -> Result<(usize, usize, PixelBuf), String> {
-    objc2::rc::autoreleasepool(|_| {
-        let (display, _filter) = RegionCapturer::build(monitor, &[])?;
-        let image = capture_display(&display, monitor, &NSArray::new())?;
-        image_to_rgba_region(&image, region)
-    })
 }
 
 /// Copy a 32-bit CGImage into a plain RGBA8 buffer.
