@@ -52,7 +52,8 @@ fn selected_frame(
     } else {
         let desktop = overlay::desktop_frame(app).ok_or("截图会话已结束，请重新截图")?;
         let screen = desktop.monitor.rect;
-        let px = desktop.to_pixels(&global).ok_or("选区太小，请重新框选")?;
+        let local = Rect::new(global.x - screen.x, global.y - screen.y, global.w, global.h);
+        let px = desktop.to_pixels(&local).ok_or("选区太小，请重新框选")?;
         Ok((monitor_id, desktop, px, screen))
     }
 }
@@ -140,15 +141,23 @@ pub fn copy_region(window: WebviewWindow, app: AppHandle, rect: Rect, annotation
 /// when the selection is clean. The layer comes from the overlay page as a
 /// base64 PNG sized exactly like the crop; anything else is a bug to report.
 fn annotated_crop(frame: &Frame, px: &IRect, annotation: Option<&str>) -> Result<Option<PixelBuf>, String> {
+    if annotation.is_none() {
+        return Ok(None);
+    }
+    let base = frame.crop_rgba(px);
+    annotated_rgba(&base, px.w, px.h, annotation)
+}
+
+fn annotated_rgba(base: &[u8], w_expected: i32, h_expected: i32, annotation: Option<&str>) -> Result<Option<PixelBuf>, String> {
     let Some(encoded) = annotation else { return Ok(None) };
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(encoded)
         .map_err(|e| format!("标注数据无法解码：{e}"))?;
     let (w, h, layer) = capture::decode_png(&bytes)?;
-    if (w as i32, h as i32) != (px.w, px.h) {
-        return Err(format!("标注图层尺寸不匹配：{w}x{h}，应为 {}x{}", px.w, px.h));
+    if (w as i32, h as i32) != (w_expected, h_expected) {
+        return Err(format!("标注图层尺寸不匹配：{w}x{h}，应为 {w_expected}x{h_expected}"));
     }
-    Ok(Some(capture::composite_overlay(&frame.crop_rgba(px), &layer)?))
+    Ok(Some(capture::composite_overlay(base, &layer)?))
 }
 
 #[tauri::command]
@@ -245,79 +254,139 @@ struct Prepared {
     image_url: String,
 }
 
-/// One recognition attempt on the blocking pool, timed. The caller layers the
-/// staged timeouts and the fast fallback around this.
+/// One in-process recognition attempt on the blocking pool, timed.
 async fn recognize_pass(
     image: CFRetained<CGImage>,
     langs: Vec<String>,
     level: ocr::Level,
+    cpu_only: bool,
 ) -> Result<(Vec<ocr::OcrLine>, u128), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let started = crate::util::now_ms();
-        let lines = match level {
-            ocr::Level::Accurate => ocr::recognize(&image, &langs)?,
-            ocr::Level::Fast => ocr::recognize_fast(&image, &langs)?,
-        };
+        let lines = ocr::recognize_with_options(&image, &langs, level, cpu_only)?;
         let elapsed = crate::util::now_ms() - started;
-        clog!("ocr: {} line(s) in {elapsed} ms ({level:?})", lines.len());
+        clog!(
+            "ocr: {} line(s) in {elapsed} ms ({level:?}, {})",
+            lines.len(),
+            if cpu_only { "cpu" } else { "default" }
+        );
         Ok((lines, elapsed))
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
-const HUNG_MSG: &str = "文字识别超时：系统的识别服务暂时没有响应，快速识别也失败了（macOS 升级后的偶发问题）。请按 Esc 关闭后稍等一分钟再试；反复出现时重启电脑可恢复。";
-const SLOW_AFTER: std::time::Duration = std::time::Duration::from_secs(20);
-const HANG_AFTER: std::time::Duration = std::time::Duration::from_secs(40);
+/// Run Accurate OCR in a fresh `--ocr-helper` child process (clean Vision
+/// session, immune to process-wide `CRImageReaderError` / sleep-wake corruption).
+async fn recognize_via_helper_pass(
+    rgba: Arc<PixelBuf>,
+    width: u32,
+    height: u32,
+    langs: Vec<String>,
+) -> Result<(Vec<ocr::OcrLine>, u128), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let started = crate::util::now_ms();
+        let lines = ocr::recognize_via_helper(&rgba, width, height, &langs, HELPER_AFTER)?;
+        let elapsed = crate::util::now_ms() - started;
+        clog!("ocr: {} line(s) in {elapsed} ms (isolated helper)", lines.len());
+        Ok((lines, elapsed))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+const HUNG_MSG: &str = "文字识别超时：系统的识别服务暂时没有响应（macOS 偶发问题）。请按 Esc 关闭后重试；反复出现时重启 Cuting 或电脑可恢复。";
+const SLOW_AFTER: std::time::Duration = std::time::Duration::from_secs(15);
+const HANG_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
+const HELPER_AFTER: std::time::Duration = std::time::Duration::from_secs(25);
+const DEFAULT_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(15);
 const FAST_AFTER: std::time::Duration = std::time::Duration::from_secs(15);
 
-/// Run staged Vision OCR (accurate -> slow notice at 20 s -> fast fallback at
-/// 40 s, or straight to fast during cooldown after a hang).
+/// Recover from an in-process Vision error or hang: first try an isolated
+/// `--ocr-helper` subprocess (fresh Vision session, full Accurate CJK/Latin
+/// quality), then fall back to the Fast level as a last resort.
+async fn recover_ocr(
+    image: CFRetained<CGImage>,
+    rgba: Arc<PixelBuf>,
+    width: u32,
+    height: u32,
+    langs: Vec<String>,
+    primary_err: String,
+) -> Result<(Vec<ocr::OcrLine>, u128, bool), String> {
+    match recognize_via_helper_pass(rgba, width, height, langs.clone()).await {
+        Ok((lines, elapsed)) => return Ok((lines, elapsed, false)),
+        Err(helper_err) => clog!("ocr: isolated helper failed: {helper_err}"),
+    }
+    let fast = recognize_pass(image, langs, ocr::Level::Fast, true);
+    match tokio::time::timeout(FAST_AFTER, fast).await {
+        Ok(Ok((lines, elapsed))) => Ok((lines, elapsed, true)),
+        Ok(Err(fast_err)) => {
+            clog!("ocr: fast fallback also failed: {fast_err}");
+            Err(primary_err)
+        }
+        Err(_) => {
+            ocr::mark_hang();
+            Err(primary_err)
+        }
+    }
+}
+
+/// Run staged Vision OCR with full error & hang recovery:
+/// 1. In-process Accurate (CPU-only) on a clean contiguous RGBA `CGImage`.
+/// 2. On Vision error: try default compute device, then an isolated
+///    `--ocr-helper` subprocess (recovering from poisoned in-process Vision
+///    sessions such as `The operation couldn't be completed` after sleep/wake),
+///    then Fast fallback.
+/// 3. On timeout (or during cooldown): route to the isolated helper first so
+///    CJK accuracy is preserved, falling back to Fast only if the helper fails.
 async fn run_ocr_staged(
     image: CFRetained<CGImage>,
+    rgba: Arc<PixelBuf>,
+    width: u32,
+    height: u32,
     langs: Vec<String>,
     on_slow: impl FnOnce() + Send,
 ) -> Result<(Vec<ocr::OcrLine>, u128, bool), String> {
     if ocr::cooling_down() {
-        clog!("ocr: system pipeline recently hung; recognizing at the fast level");
-        let pass = recognize_pass(image, langs, ocr::Level::Fast);
-        match tokio::time::timeout(FAST_AFTER, pass).await {
-            Ok(joined) => joined.map(|(lines, elapsed)| (lines, elapsed, true)),
-            Err(_) => {
-                ocr::mark_hang();
-                Err(HUNG_MSG.to_string())
-            }
+        clog!("ocr: in-process pipeline recently failed/hung; routing via isolated helper");
+        return recover_ocr(image, rgba, width, height, langs, HUNG_MSG.to_string()).await;
+    }
+
+    let mut pass = Box::pin(recognize_pass(image.clone(), langs.clone(), ocr::Level::Accurate, true));
+    let outcome = match tokio::time::timeout(SLOW_AFTER, pass.as_mut()).await {
+        Ok(res) => Some(res),
+        Err(_) => {
+            clog!("ocr: accurate CPU pass slower than {} s", SLOW_AFTER.as_secs());
+            on_slow();
+            tokio::time::timeout(HANG_AFTER - SLOW_AFTER, pass.as_mut()).await.ok()
         }
-    } else {
-        let mut pass = Box::pin(recognize_pass(image.clone(), langs.clone(), ocr::Level::Accurate));
-        match tokio::time::timeout(SLOW_AFTER, pass.as_mut()).await {
-            Ok(joined) => joined.map(|(lines, elapsed)| (lines, elapsed, false)),
-            Err(_) => {
-                clog!("ocr: accurate pass slower than 20 s; system pipeline degraded");
-                on_slow();
-                match tokio::time::timeout(HANG_AFTER - SLOW_AFTER, pass.as_mut()).await {
-                    Ok(joined) => joined.map(|(lines, elapsed)| (lines, elapsed, false)),
-                    Err(_) => {
-                        ocr::mark_hang();
-                        clog!("ocr: accurate pass hung past 40 s; retrying at the fast level");
-                        let fast = recognize_pass(image, langs, ocr::Level::Fast);
-                        match tokio::time::timeout(FAST_AFTER, fast).await {
-                            Ok(joined) => joined.map(|(lines, elapsed)| (lines, elapsed, true)),
-                            Err(_) => {
-                                ocr::mark_hang();
-                                Err(HUNG_MSG.to_string())
-                            }
-                        }
-                    }
-                }
+    };
+
+    match outcome {
+        Some(Ok((lines, elapsed))) => Ok((lines, elapsed, false)),
+        Some(Err(primary_err)) => {
+            clog!("ocr: accurate CPU pass errored ({primary_err}); retrying default device");
+            let retry = recognize_pass(image.clone(), langs.clone(), ocr::Level::Accurate, false);
+            if let Ok(Ok((lines, elapsed))) = tokio::time::timeout(DEFAULT_RETRY_AFTER, retry).await {
+                return Ok((lines, elapsed, false));
             }
+            // Both compute paths failed inside this process — Vision's
+            // process-global session is likely corrupted; isolate in a child.
+            ocr::mark_hang();
+            recover_ocr(image, rgba, width, height, langs, primary_err).await
+        }
+        None => {
+            ocr::mark_hang();
+            clog!("ocr: accurate pass hung past {} s; recovering via isolated helper", HANG_AFTER.as_secs());
+            recover_ocr(image, rgba, width, height, langs, HUNG_MSG.to_string()).await
         }
     }
 }
 
 fn prepare_preview(pixels: &[u8], width: u32, height: u32) -> Result<Prepared, String> {
-    // Preview is capped at ~1200 px on its long side to keep the data URL small.
-    let factor = (width.max(height) + 1199) / 1200;
+    // Preview is capped at ~1200 px on its long side to keep the data URL small,
+    // without ever downscaling a thin strip to 0 px on its short side.
+    let factor = ((width.max(height) + 1199) / 1200).min(width.min(height)).max(1);
     let (pw, ph, preview) = capture::downscale_rgba(pixels, width, height, factor);
     let png = capture::encode_png(&preview, pw, ph, 1.0)?;
     Ok(Prepared {
@@ -361,8 +430,9 @@ pub(crate) async fn ocr_rgba_and_show(
 ) -> Result<(), String> {
     let langs = lock(&app.state::<AppState>().settings).ocr_languages.clone();
     let image = capture::rgba_buf_to_image_alpha(rgba.clone(), width, height).ok_or("无法构建识别图像")?;
-    let prep_task = tauri::async_runtime::spawn_blocking(move || prepare_preview(&rgba, width, height));
-    let (lines, elapsed, degraded) = run_ocr_staged(image, langs, on_slow).await?;
+    let prep_rgba = rgba.clone();
+    let prep_task = tauri::async_runtime::spawn_blocking(move || prepare_preview(&prep_rgba, width, height));
+    let (lines, elapsed, degraded) = run_ocr_staged(image, rgba, width, height, langs, on_slow).await?;
     let prep = prep_task.await.map_err(|e| e.to_string())??;
     let payload = result_payload(mode, prep, lines, elapsed, degraded);
     overlay::show_result(app, payload, anchor);
@@ -386,20 +456,32 @@ pub async fn ocr_region(
     let langs = lock(&state.settings).ocr_languages.clone();
     let mode = if action == "translate" { "translate" } else { "ocr" };
     clog!("ocr region {rect:?} (action {action}, session {session_id})");
-    let image = frame.crop_image(&px).ok_or("裁剪截图失败")?;
+    // Crop into a clean contiguous RGBA8 buffer once: avoids passing an
+    // IOSurface-backed ScreenCaptureKit sub-image to Vision (which can trigger
+    // `com.apple.vis` buffer transfer errors) and is shared with preview +
+    // isolated subprocess recovery.
+    let clean_rgba = Arc::new(frame.crop_rgba(&px));
+    let (w, h) = (px.w as u32, px.h as u32);
+    let image = capture::rgba_buf_to_image(clean_rgba.clone(), w, h)
+        .or_else(|| frame.crop_image(&px))
+        .ok_or("裁剪截图失败")?;
 
     // Run preview preparation (annotation composite + downscale + PNG encode)
     // in parallel with Vision OCR so preview encoding time is hidden behind
     // recognition latency.
+    let prep_rgba = clean_rgba.clone();
     let prep_task = tauri::async_runtime::spawn_blocking(move || -> Result<Prepared, String> {
-        let annotated = annotated_crop(&frame, &px, annotation.as_deref())?;
-        let pixels = annotated.unwrap_or_else(|| frame.crop_rgba(&px));
-        prepare_preview(&pixels, px.w as u32, px.h as u32)
+        let annotated = annotated_rgba(&prep_rgba, px.w, px.h, annotation.as_deref())?;
+        let pixels: &[u8] = match annotated.as_ref() {
+            Some(buf) => buf,
+            None => &prep_rgba,
+        };
+        prepare_preview(pixels, w, h)
     });
 
     let slow_app = app.clone();
     let slow_label = window.label().to_string();
-    let (lines, elapsed, degraded) = run_ocr_staged(image, langs, move || {
+    let (lines, elapsed, degraded) = run_ocr_staged(image, clean_rgba, w, h, langs, move || {
         let _ = slow_app.emit_to(&slow_label, "ocr-slow", ());
     })
     .await?;

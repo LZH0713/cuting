@@ -16,12 +16,18 @@ export function ResultWindow() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const seq = useRef(0);
+  const targetRef = useRef('');
+
+  const updateTarget = (next: string) => {
+    targetRef.current = next;
+    setTarget(next);
+  };
 
   const translateNow = async (source: string, id: number) => {
     setLoading(true);
     setError('');
     try {
-      const result = await call<Translation>('translate_text', { text: source, target: target || null });
+      const result = await call<Translation>('translate_text', { text: source, target: targetRef.current || null });
       if (id !== seq.current) return;
       setTranslation(result);
     } catch (e) {
@@ -49,7 +55,7 @@ export function ResultWindow() {
     call<AppInfo>('get_app_info')
       .then((info) => {
         setLangs(info.langs);
-        setTarget(info.settings.targetLang);
+        updateTarget(info.settings.targetLang);
       })
       .catch(() => {});
     void take();
@@ -80,7 +86,7 @@ export function ResultWindow() {
                 : ''}
             </span>
             <span className="grow" />
-            <select value={target} onChange={(e) => setTarget(e.target.value)} disabled={!item} title="目标语言">
+            <select value={target} onChange={(e) => updateTarget(e.target.value)} disabled={!item} title="目标语言">
               {langs.map((l) => (
                 <option key={l.code} value={l.code}>{l.name}</option>
               ))}

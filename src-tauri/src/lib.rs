@@ -39,6 +39,13 @@ pub struct AppState {
     pub selftest: bool,
 }
 
+/// Isolated Vision OCR worker entry point (`cuting --ocr-helper`), invoked
+/// before Tauri/AppKit initializes so a poisoned Vision session in a
+/// long-running menu-bar process can recover in a clean process.
+pub fn run_ocr_helper_main() -> i32 {
+    ocr::run_helper_io(std::io::stdin().lock(), std::io::stdout().lock())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // A panic ends the process (release sets panic=abort), and with no

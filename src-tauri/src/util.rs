@@ -41,7 +41,9 @@ pub fn log(args: std::fmt::Arguments) {
     let line = format!("{} {}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f"), args);
     eprintln!("{line}");
     let Ok(mut guard) = LOG_FILE.lock() else { return };
-    if guard.is_none() {
+    // Reopen if an external cleaner unlinked `~/Library/Logs/Cuting/app.log`
+    // while the menu-bar app stayed running.
+    if guard.is_none() || !log_file_path().exists() {
         *guard = open_log_file();
     }
     if let Some(file) = guard.as_mut() {

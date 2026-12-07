@@ -164,7 +164,10 @@ const YOUDAO_ERRORS: &[(&str, &str)] = &[
     ("103", "翻译文本过长"),
     ("104", "不支持的 API 类型"),
     ("105", "不支持的签名类型"),
+    ("106", "无效的结果类型"),
+    ("107", "无效的加密类型"),
     ("108", "应用 ID 无效"),
+    ("109", "batchLog 格式不正确"),
     ("110", "没有可用的文本翻译服务实例，请到有道智云控制台创建"),
     ("111", "开发者账号无效"),
     ("112", "请求服务无效"),
@@ -172,9 +175,17 @@ const YOUDAO_ERRORS: &[(&str, &str)] = &[
     ("201", "解密失败"),
     ("202", "签名检验失败，请检查应用 ID 和应用密钥"),
     ("203", "当前 IP 不在可访问 IP 列表内"),
+    ("205", "请求的接口与应用的平台类型不一致"),
+    ("206", "时间戳无效导致签名校验失败，请检查系统时间"),
+    ("207", "重放请求"),
     ("301", "词典查询失败"),
     ("302", "翻译查询失败"),
     ("303", "服务异常"),
+    ("304", "翻译失败，请稍后重试"),
+    ("308", "翻译失败"),
+    ("401", "账户已欠费，请到有道智云控制台充值"),
+    ("411", "访问频率受限，请稍后再试"),
+    ("412", "长请求过于频繁，请稍后再试"),
 ];
 
 /// Youdao answers `errorCode` as a string, but a number is tolerated.
@@ -201,17 +212,29 @@ pub fn parse_youdao(v: &serde_json::Value) -> Result<(String, Option<String>), S
     Ok((text, source))
 }
 
+/// Decode a UTF-16 slice to a UTF-8 string the same way Java's
+/// `String.getBytes(StandardCharsets.UTF_8)` does: unpaired surrogates at a
+/// split boundary become `'?'`.
+fn utf16_slice_to_java_utf8(units: &[u16]) -> String {
+    char::decode_utf16(units.iter().copied())
+        .map(|r| r.unwrap_or('?'))
+        .collect()
+}
+
 /// Youdao's "input": the stand-in for the text inside the signature. Short
-/// texts sign as they are; long ones as first ten characters + length + last
-/// ten. Length is in characters, as in Youdao's own SDKs.
+/// texts sign as they are; long ones as first 10 UTF-16 code units + UTF-16
+/// length + last 10 UTF-16 code units (matching Youdao's Java backend:
+/// `q.length()`, `q.substring(0, 10)`, `q.substring(len - 10)`). Using Unicode
+/// scalar values instead of UTF-16 code units breaks with error 202 whenever
+/// text longer than 20 units contains any emoji or other non-BMP character.
 pub fn youdao_input(text: &str) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    if chars.len() <= 20 {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    if units.len() <= 20 {
         return text.to_string();
     }
-    let head: String = chars[..10].iter().collect();
-    let tail: String = chars[chars.len() - 10..].iter().collect();
-    format!("{head}{}{tail}", chars.len())
+    let head = utf16_slice_to_java_utf8(&units[..10]);
+    let tail = utf16_slice_to_java_utf8(&units[units.len() - 10..]);
+    format!("{head}{}{tail}", units.len())
 }
 
 /// Youdao API signature, type v3: SHA-256 of app key, input, salt, time and secret.
@@ -260,7 +283,7 @@ async fn deepl(client: &reqwest::Client, text: &str, target: &Lang, source: Opti
     }
     let response = client
         .post(format!("{host}/v2/translate"))
-        .header("Authorization", format!("DeepL-Key-{key}"))
+        .header("Authorization", format!("DeepL-Auth-Key {key}"))
         .form(&form)
         .send()
         .await
@@ -489,9 +512,15 @@ mod tests {
         // Up to 20 characters the text signs as it is.
         assert_eq!(youdao_input("hello"), "hello");
         assert_eq!(youdao_input(&"a".repeat(20)), "a".repeat(20));
-        // Beyond that: first ten, length, last ten — counted in characters.
+        // Beyond that: first ten, length, last ten — counted in UTF-16 code units.
         assert_eq!(youdao_input(&"a".repeat(21)), format!("{}21{}", "a".repeat(10), "a".repeat(10)));
         assert_eq!(youdao_input(&"中".repeat(25)), format!("{}25{}", "中".repeat(10), "中".repeat(10)));
+        // Emoji (non-BMP) counts as 2 UTF-16 code units; a surrogate pair split
+        // right at index 10 turns the unpaired half into '?' like Java UTF-8.
+        let with_emoji = "🔥 Hello world, this is a test message with emoji 🚀 and more text";
+        assert_eq!(youdao_input(with_emoji), format!("🔥 Hello w{} more text", with_emoji.encode_utf16().count()));
+        let split_boundary = "123456789🔥abcdefghij1234567890";
+        assert_eq!(youdao_input(split_boundary), "123456789?311234567890");
         // sha256("key" + "hello" + "1" + "1700000000" + "secret"), lowercase hex.
         assert_eq!(
             youdao_sign("key", "hello", "1", 1_700_000_000, "secret"),
@@ -536,6 +565,10 @@ mod tests {
         let english = rt.block_on(translate(&client, &config, "截图完成后可以直接提取文字", "en", None)).unwrap();
         assert!(english.text.to_lowercase().contains("text"), "{}", english.text);
         eprintln!("zh→en → {}", english.text);
+        let emoji = "🔥 Hello world, this is a test message with emoji 🚀 and more text";
+        let emoji_zh = rt.block_on(translate(&client, &config, emoji, "zh-CN", None)).unwrap();
+        assert!(emoji_zh.text.contains("表情") || emoji_zh.text.contains("测试"), "{}", emoji_zh.text);
+        eprintln!("emoji → {}", emoji_zh.text);
     }
 
     #[test]

@@ -1023,7 +1023,7 @@ pub fn composite_overlay(base: &[u8], over: &[u8]) -> Result<PixelBuf, String> {
 
 /// Shrink RGBA8 by an integer factor with box averaging (for previews).
 pub fn downscale_rgba(rgba: &[u8], width: u32, height: u32, factor: u32) -> (u32, u32, Vec<u8>) {
-    if factor <= 1 {
+    if factor <= 1 || width < factor || height < factor {
         return (width, height, rgba.to_vec());
     }
     let (fw, fh) = (width / factor, height / factor);
