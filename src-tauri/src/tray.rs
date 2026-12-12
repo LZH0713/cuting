@@ -8,10 +8,13 @@ use crate::overlay::{self, Mode};
 use crate::util::lock;
 use crate::AppState;
 
+#[cfg(target_os = "macos")]
 const TRAY_ICON: &[u8] = include_bytes!("../icons/tray.png");
+#[cfg(not(target_os = "macos"))]
+const TRAY_ICON: &[u8] = include_bytes!("../icons/32x32.png");
 
 fn tray_image() -> tauri::image::Image<'static> {
-    tauri::image::Image::from_bytes(TRAY_ICON).expect("icons/tray.png is a valid PNG")
+    tauri::image::Image::from_bytes(TRAY_ICON).expect("tray icon is a valid PNG")
 }
 
 fn menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
@@ -55,9 +58,8 @@ fn menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
 }
 
 pub fn create(app: &mut tauri::App) -> tauri::Result<()> {
-    TrayIconBuilder::with_id("main")
+    let builder = TrayIconBuilder::with_id("main")
         .icon(tray_image())
-        .icon_as_template(true)
         .tooltip("Cuting 截图")
         .show_menu_on_left_click(false)
         .menu(&menu(app.handle())?)
@@ -77,8 +79,10 @@ pub fn create(app: &mut tauri::App) -> tauri::Result<()> {
             if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
                 overlay::start(tray.app_handle(), Mode::Shot);
             }
-        })
-        .build(app)?;
+        });
+    #[cfg(target_os = "macos")]
+    let builder = builder.icon_as_template(true);
+    builder.build(app)?;
     Ok(())
 }
 

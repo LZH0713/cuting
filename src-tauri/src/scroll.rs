@@ -17,8 +17,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::Engine as _;
+#[cfg(target_os = "macos")]
 use objc2::MainThreadMarker;
-use objc2_app_kit::{NSWindow, NSWindowCollectionBehavior, NSScreenSaverWindowLevel};
+#[cfg(target_os = "macos")]
+use objc2_app_kit::{NSScreenSaverWindowLevel, NSWindow, NSWindowCollectionBehavior};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
@@ -611,9 +613,9 @@ pub struct Job {
     /// screen-recording permission and fully deterministically.
     pub test_frames: Option<Arc<Vec<(usize, usize, Vec<u8>)>>>,
     pub test_idx: AtomicU32,
-    /// The app that was frontmost before the screenshot started; focus goes
-    /// back there once the panel closes.
-    pub previous_app_pid: Option<i32>,
+    /// The app/window that was frontmost before the screenshot started; focus
+    /// goes back there once the panel closes.
+    pub previous_focus: Option<crate::overlay::PreviousFocus>,
 }
 
 /// The panel preview, kept in sync incrementally (`mmap`-backed for tall previews).
@@ -679,7 +681,7 @@ pub fn start(
         dumps: AtomicU32::new(0),
         test_frames: test_frames,
         test_idx: AtomicU32::new(0),
-        previous_app_pid: previous,
+        previous_focus: previous,
     });
     *lock(&app.state::<AppState>().scroll) = Some(job.clone());
 
@@ -732,7 +734,7 @@ pub async fn save(app: &AppHandle) -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())??;
     teardown(app);
-    crate::commands::spawn_save_dialog(app, png, format!("长截图 {}.png", file_stamp()), job.previous_app_pid);
+    crate::commands::spawn_save_dialog(app, png, format!("长截图 {}.png", file_stamp()), job.previous_focus);
     Ok(())
 }
 
@@ -819,9 +821,12 @@ fn teardown(app: &AppHandle) {
     let _ = app.run_on_main_thread(move || {
         for label in [OUTLINE_LABEL, PANEL_LABEL] {
             if let Some(window) = handle.get_webview_window(label) {
+                #[cfg(target_os = "macos")]
                 if let Some(ns) = crate::overlay::ns_window(&window) {
                     ns.orderOut(None);
                 }
+                #[cfg(target_os = "windows")]
+                let _ = window.hide();
                 let _ = window.destroy();
             }
         }
@@ -1252,6 +1257,7 @@ pub(crate) fn ensure_window(app: &AppHandle, label: &str) -> Result<WebviewWindo
         .title("Cuting 长截图")
         .decorations(false)
         .transparent(true)
+        .no_redirection_bitmap(true)
         .shadow(label == PANEL_LABEL)
         .always_on_top(true)
         .visible_on_all_workspaces(true)
@@ -1264,6 +1270,7 @@ pub(crate) fn ensure_window(app: &AppHandle, label: &str) -> Result<WebviewWindo
         .map_err(|e| format!("创建长截图窗口失败：{e}"))
 }
 
+#[cfg(target_os = "macos")]
 pub(crate) fn configure(level_window: &NSWindow, pass_through: bool, shadow: bool) {
     level_window.setLevel(NSScreenSaverWindowLevel);
     level_window.setCollectionBehavior(
@@ -1277,46 +1284,53 @@ pub(crate) fn configure(level_window: &NSWindow, pass_through: bool, shadow: boo
     level_window.setIgnoresMouseEvents(pass_through);
 }
 
-/// Start a native macOS WindowServer drag for the scroll control panel header.
+/// Start a native window drag for the scroll control panel header.
 pub fn start_panel_drag(window: &WebviewWindow) {
-    let Some(mtm) = MainThreadMarker::new() else { return };
-    if objc2_app_kit::NSEvent::pressedMouseButtons() & 1 == 0 {
-        return;
+    #[cfg(target_os = "macos")]
+    {
+        let Some(mtm) = MainThreadMarker::new() else { return };
+        if objc2_app_kit::NSEvent::pressedMouseButtons() & 1 == 0 {
+            return;
+        }
+        let Some(ns) = crate::overlay::ns_window(window) else { return };
+        let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+        let win_num = ns.windowNumber();
+        let event = app
+            .currentEvent()
+            .filter(|e| {
+                matches!(
+                    e.r#type(),
+                    objc2_app_kit::NSEventType::LeftMouseDown | objc2_app_kit::NSEventType::LeftMouseDragged
+                ) && e.windowNumber() == win_num
+            })
+            .or_else(|| {
+                let loc = ns.convertPointFromScreen(objc2_app_kit::NSEvent::mouseLocation());
+                objc2_app_kit::NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+                    objc2_app_kit::NSEventType::LeftMouseDown,
+                    loc,
+                    objc2_app_kit::NSEventModifierFlags::empty(),
+                    objc2_foundation::NSProcessInfo::processInfo().systemUptime(),
+                    win_num,
+                    None,
+                    0,
+                    1,
+                    1.0,
+                )
+            });
+        if let Some(event) = event {
+            ns.performWindowDragWithEvent(&event);
+        }
     }
-    let Some(ns) = crate::overlay::ns_window(window) else { return };
-    let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
-    let win_num = ns.windowNumber();
-    let event = app
-        .currentEvent()
-        .filter(|e| {
-            matches!(
-                e.r#type(),
-                objc2_app_kit::NSEventType::LeftMouseDown | objc2_app_kit::NSEventType::LeftMouseDragged
-            ) && e.windowNumber() == win_num
-        })
-        .or_else(|| {
-            let loc = ns.convertPointFromScreen(objc2_app_kit::NSEvent::mouseLocation());
-            objc2_app_kit::NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
-                objc2_app_kit::NSEventType::LeftMouseDown,
-                loc,
-                objc2_app_kit::NSEventModifierFlags::empty(),
-                objc2_foundation::NSProcessInfo::processInfo().systemUptime(),
-                win_num,
-                None,
-                0,
-                1,
-                1.0,
-            )
-        });
-    if let Some(event) = event {
-        ns.performWindowDragWithEvent(&event);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = window.start_dragging();
     }
 }
 
 /// Where the tall live-preview sidebar goes: parked beside the capture region
 /// matching its height (clamped to a comfortable range), falling back to the
-/// right edge of the monitor for full-width selections (ScreenCaptureKit
-/// excludes the panel by window id so captured pixels stay clean).
+/// right edge of the monitor for full-width selections (capture excludes the
+/// panel so captured pixels stay clean).
 pub(crate) fn panel_frame(region: &Rect, monitor: &Rect) -> Rect {
     let w = PANEL_WIDTH.min((monitor.w - 24.0).max(200.0));
     let max_h = (monitor.h - 48.0).max(260.0).min(PANEL_MAX_HEIGHT);
@@ -1339,25 +1353,26 @@ pub(crate) fn panel_frame(region: &Rect, monitor: &Rect) -> Rect {
 /// other app". Its content is the pixels under test.
 pub(crate) fn ensure_driver_window(app: &AppHandle, rect: &Rect) -> Result<WebviewWindow, String> {
     let window = ensure_window(app, DRIVER_LABEL)?;
+    #[cfg(target_os = "macos")]
     if let Some(ns) = crate::overlay::ns_window(&window) {
         configure(&ns, false, false);
         ns.setFrame_display(crate::overlay::to_ns_rect(rect), false);
         ns.orderFrontRegardless();
     }
+    #[cfg(target_os = "windows")]
+    {
+        crate::overlay::position_window_logical(&window, rect, true, false);
+    }
     Ok(window)
 }
 
+#[cfg(target_os = "macos")]
 fn ensure_windows(app: &AppHandle, region: &Rect, monitor_rect: &Rect) -> Result<Vec<u32>, String> {
     MainThreadMarker::new().ok_or("ensure_windows must run on the main thread")?;
     let mut ids = Vec::with_capacity(2);
     let outline = ensure_window(app, OUTLINE_LABEL)?;
     if let Some(ns) = crate::overlay::ns_window(&outline) {
         configure(&ns, true, false);
-        // The border must never overlap the captured region: the outline
-        // window is inflated so its stroke lives entirely outside `region`.
-        // Whether or not ScreenCaptureKit honours the window exclusion, the
-        // captured pixels stay clean. The ring may extend off-screen at the
-        // display's edge — harmless, it just isn't visible there.
         let ring = Rect::new(region.x - 6.0, region.y - 6.0, region.w + 12.0, region.h + 12.0);
         ns.setFrame_display(crate::overlay::to_ns_rect(&ring), false);
         ns.orderFrontRegardless();
@@ -1369,12 +1384,26 @@ fn ensure_windows(app: &AppHandle, region: &Rect, monitor_rect: &Rect) -> Result
         ns.setFrame_display(crate::overlay::to_ns_rect(&panel_frame(region, monitor_rect)), false);
         ns.orderFrontRegardless();
         ns.invalidateShadow();
-        // The panel takes the keys (Enter saves, Esc cancels). Scrolling stays
-        // positional on macOS, so this never steals it from the target app.
         ns.makeKeyWindow();
         ids.push(ns.windowNumber() as u32);
     }
     Ok(ids)
+}
+
+#[cfg(target_os = "windows")]
+fn ensure_windows(app: &AppHandle, region: &Rect, monitor_rect: &Rect) -> Result<Vec<u32>, String> {
+    let outline = ensure_window(app, OUTLINE_LABEL)?;
+    let _ = outline.set_ignore_cursor_events(true);
+    crate::overlay::exclude_window_from_capture(&outline, true);
+    let ring = Rect::new(region.x - 6.0, region.y - 6.0, region.w + 12.0, region.h + 12.0);
+    crate::overlay::position_window_logical(&outline, &ring, true, false);
+
+    let panel = ensure_window(app, PANEL_LABEL)?;
+    crate::overlay::exclude_window_from_capture(&panel, true);
+    let pf = panel_frame(region, monitor_rect);
+    crate::overlay::position_window_logical(&panel, &pf, true, true);
+    // Excluded via `WDA_EXCLUDEFROMCAPTURE` at the Win32 compositor level.
+    Ok(Vec::new())
 }
 
 #[cfg(test)]

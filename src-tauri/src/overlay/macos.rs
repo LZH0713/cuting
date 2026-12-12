@@ -1,88 +1,46 @@
-//! The full-screen selection overlay: capture flow, window lifecycle, and the
-//! AppKit glue that Tauri's window API doesn't expose.
-//!
-//! Latency notes, since this is the hot path:
-//! - Overlay windows are created once at startup and kept hidden, so no
-//!   WebView is ever cold-started by a hotkey press.
-//! - The frozen frame is a native `NSImageView` *behind* the transparent
-//!   webview. Pixels never cross IPC; the web layer only draws UI.
+//! macOS full-screen selection overlay: AppKit window lifecycle, native
+//! `NSImageView` frozen backdrop, and native magnifier.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::OnceLock;
 
+use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{AnyThread, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationOptions, NSColor, NSCursor, NSFont, NSImage, NSImageScaling, NSImageView,
-    NSAutoresizingMaskOptions, NSRunningApplication, NSScreenSaverWindowLevel, NSEvent, NSEventMask,
-    NSEventModifierFlags, NSEventType, NSTextField, NSTextAlignment, NSView, NSWindow, NSWindowAnimationBehavior,
+    NSApplication, NSApplicationActivationOptions, NSAutoresizingMaskOptions, NSColor, NSCursor, NSEvent, NSEventMask,
+    NSEventModifierFlags, NSEventType, NSFont, NSImage, NSImageScaling, NSImageView, NSRunningApplication,
+    NSScreenSaverWindowLevel, NSTextAlignment, NSTextField, NSView, NSWindow, NSWindowAnimationBehavior,
     NSWindowCollectionBehavior, NSWindowOrderingMode, NSWorkspace,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
-    CGDisplayBounds, CGDisplayChangeSummaryFlags, CGDisplayRegisterReconfigurationCallback, CGDirectDisplayID,
+    CGDirectDisplayID, CGDisplayBounds, CGDisplayChangeSummaryFlags, CGDisplayRegisterReconfigurationCallback,
     CGMainDisplayID,
 };
-use objc2_foundation::{NSObjectNSKeyValueCoding, NSProcessInfo, NSNumber, NSString};
-use block2::RcBlock;
-use serde::Serialize;
-use std::ptr::NonNull;
+use objc2_foundation::{NSNumber, NSObjectNSKeyValueCoding, NSProcessInfo, NSString};
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
-use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
+use super::{
+    alert, is_active, monitor_id_from_label, overlay_label, payload_for, result_frame, zoom_at_cursor, Mode, Session,
+    StartPayload, HIDDEN_OVERLAY_SIZE, MAG_CSS, MAG_LABEL_CSS, NEXT_SESSION, OVERLAY_RECYCLE_DELAY, RESULT_LABEL,
+    RESULT_SIZE, SETTINGS_LABEL,
+};
 use crate::capture::{self, Frame};
 use crate::clog;
-use crate::geo::{cg_rect, MonitorInfo, Rect, WinRect};
+use crate::geo::{cg_rect, MonitorInfo, Rect};
 use crate::util::lock;
 use crate::AppState;
 
-pub const RESULT_LABEL: &str = "result";
-pub const SETTINGS_LABEL: &str = "settings";
-const RESULT_SIZE: (f64, f64) = (600.0, 540.0);
+/// PID of the frontmost app before the capture began.
+pub type PreviousFocus = i32;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum Mode {
-    Shot,
-    Ocr,
-    Translate,
-}
-
-impl Mode {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Shot => "截图",
-            Self::Ocr => "提取文字",
-            Self::Translate => "截图翻译",
-        }
-    }
-}
-
-pub struct Session {
-    pub id: u64,
-    pub mode: Mode,
-    /// One frozen frame per display, for that display's overlay and payload.
-    pub frames: Vec<Frame>,
-    /// Composited multi-display frame, built lazily only if a crop actually
-    /// spans displays (avoiding main-thread compositing and duplicate buffers
-    /// on single-display captures).
-    pub desktop: Option<Frame>,
-    pub previous_app_pid: Option<i32>,
-}
-
-/// Last magnifier redraw (ms epoch): the per-event monitor is throttled to
-/// ~30 updates/s, because everything it does runs inline with event delivery.
 static MAG_LAST_UPDATE: AtomicU64 = AtomicU64::new(0);
-
-static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
-/// Generation counter for delayed idle recycling of used overlay windows.
-/// Bumped whenever a capture starts or ends so stale recycle timers self-cancel.
 static RECYCLE_SEQ: AtomicU64 = AtomicU64::new(0);
-/// True between "hotkey pressed" and "pixels are in", so a double press
-/// cancels instead of starting a second capture.
 static CAPTURING: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
@@ -93,23 +51,6 @@ thread_local! {
     static ESC_MONITOR: RefCell<Option<Retained<AnyObject>>> = RefCell::new(None);
 }
 
-/// Native magnifier size in CSS pixels.
-const MAG_CSS: f64 = 126.0;
-/// Height of the colour readout under the magnifier.
-const MAG_LABEL_CSS: f64 = 17.0;
-/// Half of the patch side in physical pixels (side = 2 * MAG_HALF + 1).
-const MAG_HALF: i32 = 10;
-
-fn overlay_label(monitor_id: u32) -> String {
-    format!("overlay-{monitor_id}")
-}
-
-pub fn monitor_id_from_label(label: &str) -> Option<u32> {
-    label.strip_prefix("overlay-")?.parse().ok()
-}
-
-/// Run `f` on the main thread: right away if we're already there, otherwise on
-/// the next main-loop turn.
 fn on_main(app: &AppHandle, f: impl FnOnce() + Send + 'static) {
     if MainThreadMarker::new().is_some() {
         f();
@@ -120,7 +61,7 @@ fn on_main(app: &AppHandle, f: impl FnOnce() + Send + 'static) {
 
 /// Flip a global CoreGraphics rect (y down, origin = main display top-left)
 /// into AppKit screen coordinates (y up, origin = main display bottom-left).
-pub(crate) fn to_ns_rect(rect: &Rect) -> objc2_core_foundation::CGRect {
+pub(crate) fn to_ns_rect(rect: &Rect) -> CGRect {
     let main = CGDisplayBounds(CGMainDisplayID());
     cg_rect(rect.x, main.origin.y + main.size.height - rect.bottom(), rect.w, rect.h)
 }
@@ -137,14 +78,9 @@ pub(crate) fn ns_window(window: &WebviewWindow) -> Option<Retained<NSWindow>> {
     if ptr.is_null() {
         return None;
     }
-    // SAFETY: Tauri hands out a pointer to its live NSWindow; we take our own +1.
     unsafe { Retained::retain(ptr) }
 }
 
-/// The page's own view (the WKWebView) inside a Tauri webview window.
-///
-/// `WebviewWindow::ns_view()` is *not* it: that is wry's container view, which
-/// is also the window's content view. The webview is its child.
 pub(crate) fn webview_ns_view(ns: &NSWindow) -> Option<Retained<NSView>> {
     ns.contentView()?
         .subviews()
@@ -156,108 +92,6 @@ pub(crate) fn ns_window_of(app: &AppHandle, monitor_id: u32) -> Option<Retained<
     ns_window(&app.get_webview_window(&overlay_label(monitor_id))?)
 }
 
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct StartPayload {
-    pub session_id: u64,
-    /// This overlay's window label; pages echo it when reporting selections.
-    pub label: String,
-    /// This display's global origin (CSS, y down from the main display's
-    /// top-left): display-local + origin = desktop coordinates.
-    pub x: f64,
-    pub y: f64,
-    pub monitor_id: u32,
-    pub mode: Mode,
-    /// Physical pixels per CSS pixel.
-    pub scale: f64,
-    pub width: f64,
-    pub height: f64,
-    /// Windows in z-order (front first), local to this monitor.
-    pub windows: Vec<WinRect>,
-}
-
-fn payload_for(session_id: u64, mode: Mode, frame: &Frame) -> StartPayload {
-    StartPayload {
-        session_id,
-        label: overlay_label(frame.monitor.id),
-        x: frame.monitor.rect.x,
-        y: frame.monitor.rect.y,
-        monitor_id: frame.monitor.id,
-        mode,
-        scale: frame.scale(),
-        width: frame.monitor.rect.w,
-        height: frame.monitor.rect.h,
-        windows: frame.windows.clone(),
-    }
-}
-
-/// What an overlay window needs to know. Offered on demand because an event
-/// fired before a freshly created page finished loading would be lost.
-pub fn start_payload(app: &AppHandle, monitor_id: u32) -> Option<StartPayload> {
-    let state = app.state::<AppState>();
-    let session = lock(&state.session);
-    let session = session.as_ref()?;
-    let frame = session.frames.iter().find(|f| f.monitor.id == monitor_id)?;
-    Some(payload_for(session.id, session.mode, frame))
-}
-
-pub fn is_active(app: &AppHandle) -> bool {
-    lock(&app.state::<AppState>().session).is_some()
-}
-
-/// A cheap clone of the frozen frame for `monitor_id` in the active session.
-pub fn frame(app: &AppHandle, monitor_id: u32) -> Option<Frame> {
-    lock(&app.state::<AppState>().session).as_ref()?.frames.iter().find(|f| f.monitor.id == monitor_id).cloned()
-}
-
-/// A cheap clone of the composited desktop (every display in one frame).
-/// Built lazily and cached on the session so single-display captures never
-/// allocate or composite a redundant full-desktop buffer.
-pub fn desktop_frame(app: &AppHandle) -> Option<Frame> {
-    let state = app.state::<AppState>();
-    let (session_id, frames) = {
-        let guard = lock(&state.session);
-        let session = guard.as_ref()?;
-        if let Some(desktop) = &session.desktop {
-            return Some(desktop.clone());
-        }
-        (session.id, session.frames.clone())
-    };
-    let desktop = capture::union_frame(&frames)?;
-    let mut guard = lock(&state.session);
-    if let Some(session) = guard.as_mut() {
-        if session.id == session_id {
-            session.desktop = Some(desktop.clone());
-        }
-    }
-    Some(desktop)
-}
-
-/// Convert a display-local selection into desktop coordinates, so crops can
-/// come from the composited desktop frame. Unclamped: a selection that
-/// extends onto another display keeps its off-window coordinates here.
-pub fn desktop_rect(app: &AppHandle, label: &str, local: &Rect) -> Option<Rect> {
-    let monitor_id = monitor_id_from_label(label)?;
-    let frame = frame(app, monitor_id)?;
-    Some(Rect::new(local.x + frame.monitor.rect.x, local.y + frame.monitor.rect.y, local.w, local.h))
-}
-
-/// Relay a page's selection rectangle to every overlay page.
-///
-/// `rect` is DESKTOP coordinates (page display-local + display origin); each
-/// page draws only the part that falls on its own display, which is what
-/// makes a selection work across screens. `rect = None` clears everywhere
-/// (a drag restarted on another screen).
-pub fn broadcast_selection(app: &AppHandle, rect: Option<Rect>, active: &str) {
-    let _ = app.emit("selection-update", serde_json::json!({ "rect": rect, "active": active }));
-}
-
-/// Id of the capture on screen. Work that finishes asynchronously compares
-/// against it to notice that the user cancelled in the meantime.
-pub fn session_id(app: &AppHandle) -> Option<u64> {
-    lock(&app.state::<AppState>().session).as_ref().map(|s| s.id)
-}
-
 // ---------------------------------------------------------------- capture flow
 
 pub fn start(app: &AppHandle, mode: Mode) {
@@ -265,11 +99,6 @@ pub fn start(app: &AppHandle, mode: Mode) {
     on_main(app, move || start_on_main(&handle, mode));
 }
 
-/// Window IDs of our own visible transient/UI windows that must be excluded
-/// from ScreenCaptureKit shots (overlays, result, settings, scroll windows,
-/// and open alerts/panels). Pinned images (`pin-*`) are intentionally NOT
-/// excluded so they stay visible in screenshots and never bust the capture
-/// filter cache when idle.
 fn own_windows_to_exclude(app: &AppHandle, mtm: MainThreadMarker) -> Vec<u32> {
     let mut ids = Vec::new();
     for w in app.webview_windows().values() {
@@ -319,7 +148,7 @@ fn start_on_main(app: &AppHandle, mode: Mode) {
         clog!("no active displays, aborting capture");
         return;
     }
-    let previous_app_pid = frontmost_app_pid();
+    let previous_focus = frontmost_app_pid();
     let exclude_ids = MainThreadMarker::new().map_or_else(Vec::new, |mtm| own_windows_to_exclude(app, mtm));
     let own_pid = std::process::id() as i32;
     let handle = app.clone();
@@ -328,29 +157,28 @@ fn start_on_main(app: &AppHandle, mode: Mode) {
             tauri::async_runtime::spawn_blocking(move || capture::capture_all(&monitors, own_pid, &exclude_ids)).await;
         let result = captured.unwrap_or_else(|e| Err(format!("抓屏任务异常：{e}")));
         let handle2 = handle.clone();
-        let _ = handle.run_on_main_thread(move || finish_start(&handle2, mode, result, previous_app_pid));
+        let _ = handle.run_on_main_thread(move || finish_start(&handle2, mode, result, previous_focus));
     });
 }
 
-fn finish_start(app: &AppHandle, mode: Mode, result: Result<Vec<Frame>, String>, previous_app_pid: Option<i32>) {
+fn finish_start(app: &AppHandle, mode: Mode, result: Result<Vec<Frame>, String>, previous_focus: Option<PreviousFocus>) {
     CAPTURING.store(false, Ordering::SeqCst);
     match result {
-        Ok(frames) if !frames.is_empty() => present(app, mode, frames, previous_app_pid),
+        Ok(frames) if !frames.is_empty() => present(app, mode, frames, previous_focus),
         Err(e) => {
             clog!("capture failed: {e}");
-            activate_previous(previous_app_pid);
+            activate_previous(previous_focus);
             alert(app, "截图失败", e);
         }
         Ok(_) => clog!("capture returned no displays"),
     }
 }
 
-/// Store the frozen frames and put the overlays on screen.
-pub(crate) fn present(app: &AppHandle, mode: Mode, frames: Vec<Frame>, previous_app_pid: Option<i32>) {
-    present_inner(app, mode, frames, previous_app_pid, true)
+pub(crate) fn present(app: &AppHandle, mode: Mode, frames: Vec<Frame>, previous_focus: Option<PreviousFocus>) {
+    present_inner(app, mode, frames, previous_focus, true)
 }
 
-fn present_inner(app: &AppHandle, mode: Mode, frames: Vec<Frame>, previous_app_pid: Option<i32>, activate: bool) {
+fn present_inner(app: &AppHandle, mode: Mode, frames: Vec<Frame>, previous_focus: Option<PreviousFocus>, activate: bool) {
     RECYCLE_SEQ.fetch_add(1, Ordering::Relaxed);
     let session_id = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
     let mut ready: Vec<(String, StartPayload)> = Vec::with_capacity(frames.len());
@@ -367,13 +195,11 @@ fn present_inner(app: &AppHandle, mode: Mode, frames: Vec<Frame>, previous_app_p
         }
     }
     if ready.is_empty() {
-        // Nothing is on screen, so there must be no session either —
-        // otherwise the next hotkey press would just "cancel" an invisible one.
         alert(app, "截图失败", "无法显示截图覆盖层，请查看日志后重试".to_string());
         return;
     }
     let state = app.state::<AppState>();
-    *lock(&state.session) = Some(Session { id: session_id, mode, frames, desktop: None, previous_app_pid });
+    *lock(&state.session) = Some(Session { id: session_id, mode, frames, desktop: None, previous_focus });
     for (label, payload) in ready {
         let _ = app.emit_to(&label, "capture-start", payload);
     }
@@ -385,9 +211,6 @@ fn present_inner(app: &AppHandle, mode: Mode, frames: Vec<Frame>, previous_app_p
     install_magnifier(app);
 }
 
-/// Show the overlays without taking focus or keyboard input. Only the
-/// automated self test uses this, so a run never interrupts whatever the
-/// user is doing.
 fn show_without_activation(app: &AppHandle) {
     let monitors: Vec<u32> = lock(&app.state::<AppState>().session)
         .as_ref()
@@ -400,8 +223,6 @@ fn show_without_activation(app: &AppHandle) {
     }
 }
 
-/// Bring the overlays on screen and make ourselves the active app so the
-/// overlay receives keyboard events (Esc, arrows, Enter).
 fn show_overlays(app: &AppHandle) {
     let Some(mtm) = MainThreadMarker::new() else { return };
     let monitors: Vec<(u32, Rect)> = lock(&app.state::<AppState>().session)
@@ -412,8 +233,6 @@ fn show_overlays(app: &AppHandle) {
         return;
     }
     let application = NSApplication::sharedApplication(mtm);
-    // The deprecated call is still the one that reliably works from a
-    // non-active accessory app; `activate` alone is sometimes ignored.
     #[allow(deprecated)]
     application.activateIgnoringOtherApps(true);
     application.activate();
@@ -428,21 +247,13 @@ fn show_overlays(app: &AppHandle) {
             window.orderFrontRegardless();
         }
     }
-    // Lock cursor rects off during `select` phase so moving the native
-    // magnifier subviews cannot trigger AppKit to flash the arrow cursor
-    // against WKWebView's crosshair cursor.
     set_overlay_cursor_rects(app, false);
     NSCursor::crosshairCursor().set();
-    // The display under the mouse gets keyboard focus; Esc anywhere cancels.
     if let Some(window) = key.or_else(|| monitors.first().map(|m| m.0)).and_then(|id| ns_window_of(app, id)) {
         window.makeKeyWindow();
     }
 }
 
-/// Enable or disable AppKit cursor-rect invalidation on all overlay windows.
-/// Disabled during `select` phase (when the whole screen is a crosshair and the
-/// native magnifier moves 30 times/s); re-enabled in `toolbar` phase so CSS
-/// cursors (handles, toolbar buttons, annotation pens) work normally.
 fn set_overlay_cursor_rects(app: &AppHandle, enabled: bool) {
     for (label, window) in app.webview_windows() {
         if monitor_id_from_label(&label).is_some() {
@@ -458,16 +269,9 @@ fn set_overlay_cursor_rects(app: &AppHandle, enabled: bool) {
     }
 }
 
-/// Shrink an off-screen overlay window and its WKWebView to a tiny 16×16 box so
-/// WebKit releases its full-screen Retina/5K compositor tile buffers while idle
-/// (preserving the warm WebContent process with zero cold start).
-const HIDDEN_OVERLAY_SIZE: f64 = 16.0;
-
 fn shrink_hidden_overlay(ns: &NSWindow, label: &str) {
     let origin = ns.frame().origin;
     let tiny = cg_rect(origin.x, origin.y, HIDDEN_OVERLAY_SIZE, HIDDEN_OVERLAY_SIZE);
-    // `display: true` while ordered out is invisible to the user and lets
-    // AppKit/WebKit flush the smaller viewport so full-screen tiles are freed.
     ns.setFrame_display(tiny, true);
     let bounds = ns
         .contentView()
@@ -482,11 +286,6 @@ fn shrink_hidden_overlay(ns: &NSWindow, label: &str) {
         }
     });
 }
-
-/// Idle delay after hiding overlays before recycling their WebContent processes
-/// back to fresh 16×16 prewarmed windows. Forces WebKit/GPU to drop large
-/// full-screen 5K/Retina tile buffers while keeping subsequent hotkeys warm.
-const OVERLAY_RECYCLE_DELAY: std::time::Duration = std::time::Duration::from_secs(10);
 
 fn destroy_all_overlays(app: &AppHandle) -> usize {
     let mut destroyed = 0;
@@ -536,11 +335,7 @@ fn schedule_overlay_recycle(app: &AppHandle) {
         if !rx.await.unwrap_or(false) {
             return;
         }
-        // Return freed large frame buffers (`Malloc Large (empty)`) to macOS
-        // immediately so Activity Monitor reflects the reclaimed footprint.
         crate::util::release_unused_memory();
-        // Let AppKit/Tauri finish tearing down the old WKWebViews before
-        // recreating fresh 16×16 prewarmed windows with the same labels.
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         if RECYCLE_SEQ.load(Ordering::Relaxed) != seq {
             return;
@@ -557,15 +352,12 @@ fn schedule_overlay_recycle(app: &AppHandle) {
     });
 }
 
-/// Take every overlay off screen and release the frozen pixels and the
-/// magnifier's event monitor.
 fn hide_overlays(app: &AppHandle) {
     let mut had_overlay = false;
     for (label, window) in app.webview_windows() {
         if monitor_id_from_label(&label).is_some() {
             had_overlay = true;
             let _ = app.emit_to(&label, "capture-end", ());
-            // The view itself stays for next time; drop its image before shrinking.
             FROZEN_VIEWS.with(|views| {
                 if let Some(view) = views.borrow().get(&label) {
                     view.setImage(None);
@@ -588,18 +380,14 @@ fn hide_overlays(app: &AppHandle) {
     }
 }
 
-/// Close the overlay. Returns the app that was frontmost before the capture so
-/// the caller can hand focus back once it's done (a save dialog, a result
-/// window). Callers that show nothing call `restore` right away.
-pub fn end_session(app: &AppHandle) -> Option<i32> {
+pub fn end_session(app: &AppHandle) -> Option<PreviousFocus> {
     let handle = app.clone();
     on_main(app, move || hide_overlays(&handle));
-    lock(&app.state::<AppState>().session).take().and_then(|s| s.previous_app_pid)
+    lock(&app.state::<AppState>().session).take().and_then(|s| s.previous_focus)
 }
 
-/// Give focus back to the app that was frontmost before the last capture.
-pub fn restore(app: &AppHandle, pid: Option<i32>) {
-    on_main(app, move || activate_previous(pid));
+pub fn restore(app: &AppHandle, prev: Option<PreviousFocus>) {
+    on_main(app, move || activate_previous(prev));
 }
 
 pub fn cancel(app: &AppHandle) {
@@ -607,16 +395,13 @@ pub fn cancel(app: &AppHandle) {
     restore(app, previous);
 }
 
-fn activate_previous(pid: Option<i32>) {
+fn activate_previous(pid: Option<PreviousFocus>) {
     if let Some(app) = pid.and_then(NSRunningApplication::runningApplicationWithProcessIdentifier) {
-        // Default options: bring back the window that was active before, not
-        // every window of that app. We are the active app at this point, which
-        // is what macOS 14+ requires to hand focus to another app.
         app.activateWithOptions(NSApplicationActivationOptions(0));
     }
 }
 
-fn frontmost_app_pid() -> Option<i32> {
+fn frontmost_app_pid() -> Option<PreviousFocus> {
     if MainThreadMarker::new().is_none() {
         return None;
     }
@@ -624,15 +409,13 @@ fn frontmost_app_pid() -> Option<i32> {
     (pid != std::process::id() as i32).then_some(pid)
 }
 
-/// Set while the "grant permission" flow is active so repeated hotkey presses
-/// don't stack dialogs and pollers.
 static PERMISSION_FLOW: AtomicBool = AtomicBool::new(false);
 
 fn permission_dialog(app: &AppHandle) {
     use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
     if PERMISSION_FLOW.swap(true, Ordering::SeqCst) {
         clog!("the permission flow is already open; not opening another one");
-        return; // already guiding the user through the settings
+        return;
     }
     clog!("showing the permission dialog and opening System Settings on request");
     let handle = app.clone();
@@ -649,8 +432,6 @@ fn permission_dialog(app: &AppHandle) {
         });
 }
 
-/// Poll until the system reports the permission, then offer an immediate
-/// restart — macOS applies screen-recording changes on relaunch.
 fn watch_permission(app: AppHandle, watch: bool) {
     if !watch {
         PERMISSION_FLOW.store(false, Ordering::SeqCst);
@@ -686,8 +467,6 @@ fn offer_restart(app: &AppHandle) {
         });
 }
 
-/// Relaunch via the .app bundle — that keeps the TCC identity, launching the
-/// bare binary would look like a different app to the system.
 fn relaunch(app: &AppHandle) {
     let exe = std::env::current_exe().ok();
     let bundle = exe
@@ -708,64 +487,8 @@ pub fn open_screen_settings() {
         .spawn();
 }
 
-pub(crate) fn alert(app: &AppHandle, title: &str, message: String) {
-    use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
-    app.dialog().message(message).title(title).kind(MessageDialogKind::Error).show(|_| {});
-}
-
-/// Bind the global hotkeys from the current settings, replacing old bindings.
-/// One shortcut that is taken must not take the others down with it: every
-/// binding is attempted, and the failures are reported together.
-pub fn register_hotkeys(app: &AppHandle) -> Result<(), String> {
-    let settings = lock(&app.state::<AppState>().settings).clone();
-    app.global_shortcut().unregister_all().map_err(|e| format!("重置快捷键失败：{e}"))?;
-    let bindings = [
-        (Mode::Shot, settings.hotkeys.shot),
-        (Mode::Ocr, settings.hotkeys.ocr),
-        (Mode::Translate, settings.hotkeys.translate),
-    ];
-    let mut failures = Vec::new();
-    for (mode, combo) in bindings {
-        if combo.trim().is_empty() {
-            continue;
-        }
-        let registered = app
-            .global_shortcut()
-            .on_shortcut(combo.as_str(), move |app, _shortcut, event| {
-                if event.state() == ShortcutState::Pressed {
-                    start(app, mode);
-                }
-            })
-            .map_err(|e| e.to_string());
-        if let Err(e) = registered {
-            failures.push(format!("{}「{combo}」：{e}", mode.label()));
-        }
-    }
-    let pin_combo = settings.hotkeys.pin;
-    if !pin_combo.trim().is_empty() {
-        let registered = app
-            .global_shortcut()
-            .on_shortcut(pin_combo.as_str(), move |app, _shortcut, event| {
-                if event.state() == ShortcutState::Pressed {
-                    crate::pin::pin_clipboard(app);
-                }
-            })
-            .map_err(|e| e.to_string());
-        if let Err(e) = registered {
-            failures.push(format!("剪贴板贴图「{pin_combo}」：{e}"));
-        }
-    }
-    if failures.is_empty() {
-        Ok(())
-    } else {
-        Err(format!("快捷键已被其他应用占用，对应功能无法使用：\n{}", failures.join("\n")))
-    }
-}
-
 // ------------------------------------------------------------ overlay windows
 
-/// Create hidden overlay windows for the current displays so the first
-/// hotkey press doesn't pay for a cold WebView.
 pub fn prewarm(app: &AppHandle) {
     let monitors = capture::active_displays();
     if monitors.is_empty() {
@@ -782,9 +505,6 @@ pub fn prewarm(app: &AppHandle) {
 static RECONFIG_APP: OnceLock<AppHandle> = OnceLock::new();
 static RECONFIG_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Prewarm overlay windows for newly attached displays and destroy orphaned
-/// overlay windows (plus their cached native views) for displays that were
-/// unplugged, reclaiming their WebContent processes.
 fn sync_overlays(app: &AppHandle) {
     if is_active(app) {
         return;
@@ -796,8 +516,6 @@ fn sync_overlays(app: &AppHandle) {
             clog!("{e}");
         }
     }
-    // Never destroy every overlay if display list is temporarily empty during
-    // sleep/wake transitions.
     if active_ids.is_empty() {
         return;
     }
@@ -822,8 +540,6 @@ extern "C-unwind" fn display_reconfigured(
     flags: CGDisplayChangeSummaryFlags,
     _user_info: *mut std::ffi::c_void,
 ) {
-    // Invalidate cached ScreenCaptureKit display filters immediately so a
-    // hot-plugged or resized display never uses a stale SCDisplay handle.
     capture::invalidate_capture_cache();
     if flags.contains(CGDisplayChangeSummaryFlags::BeginConfigurationFlag) {
         return;
@@ -852,7 +568,6 @@ pub fn install_display_reconfiguration(app: &AppHandle) {
     }
 }
 
-/// Create the hidden overlay window for a display, or return the existing one.
 fn ensure_overlay_window(app: &AppHandle, monitor: &MonitorInfo) -> Result<WebviewWindow, String> {
     let label = overlay_label(monitor.id);
     if let Some(window) = app.get_webview_window(&label) {
@@ -876,8 +591,6 @@ fn ensure_overlay_window(app: &AppHandle, monitor: &MonitorInfo) -> Result<Webvi
         .map_err(|e| format!("创建覆盖层窗口失败：{e}"))?;
     if let Some(ns) = ns_window(&window) {
         configure_overlay(&ns);
-        // Keep the prewarmed hidden window at 16×16 on its display so WebKit
-        // doesn't allocate full-screen Retina/5K tile buffers before first use.
         let parked = Rect::new(monitor.rect.x, monitor.rect.y, HIDDEN_OVERLAY_SIZE, HIDDEN_OVERLAY_SIZE);
         ns.setFrame_display(to_ns_rect(&parked), false);
     }
@@ -897,7 +610,6 @@ fn configure_overlay(ns: &NSWindow) {
     ns.setIgnoresMouseEvents(false);
 }
 
-/// Fit the window to its display and put the frozen frame behind the webview.
 fn prepare_overlay(window: &WebviewWindow, frame: &Frame) -> Result<(), String> {
     let mtm = MainThreadMarker::new().ok_or("prepare_overlay must run on the main thread")?;
     let ns = ns_window(window).ok_or("覆盖层窗口尚未就绪")?;
@@ -942,12 +654,10 @@ fn prepare_overlay(window: &WebviewWindow, frame: &Frame) -> Result<(), String> 
     Ok(())
 }
 
-/// The image view sitting between the window background and the webview.
 fn frozen_view(mtm: MainThreadMarker, ns: &NSWindow, webview: &NSView, key: &str) -> Retained<NSImageView> {
     if let Some(view) = FROZEN_VIEWS.with(|views| views.borrow().get(key).cloned()) {
         return view;
     }
-    // SAFETY: plain getter on the live webview owned by the window.
     let parent = unsafe { webview.superview() }
         .or_else(|| ns.contentView())
         .expect("window has a content view");
@@ -961,12 +671,7 @@ fn frozen_view(mtm: MainThreadMarker, ns: &NSWindow, webview: &NSView, key: &str
 
 // ----------------------------------------------------------------- magnifier
 
-/// The native magnifier floats above the webview: the cursor-following zoom
-/// and its colour readout are drawn from the frozen pixels, with no IPC on
-/// pointer moves. It never sits under the cursor (it keeps an 18 px gap), so
-/// it never swallows clicks meant for the overlay.
 fn ensure_magnifier(mtm: MainThreadMarker, ns: &NSWindow, webview: &NSView, key: &str) {
-    // SAFETY: plain getter on the live webview owned by the window.
     let parent = unsafe { webview.superview() }
         .or_else(|| ns.contentView())
         .expect("window has a content view");
@@ -974,7 +679,6 @@ fn ensure_magnifier(mtm: MainThreadMarker, ns: &NSWindow, webview: &NSView, key:
         Some(view) => view,
         None => {
             let view = NSImageView::initWithFrame(NSImageView::alloc(mtm), cg_rect(0.0, 0.0, MAG_CSS, MAG_CSS));
-            // No autoresizing: the magnifier keeps its size when the window is refit.
             view.setAutoresizingMask(NSAutoresizingMaskOptions::empty());
             view.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
             view.setHidden(true);
@@ -998,8 +702,6 @@ fn ensure_magnifier(mtm: MainThreadMarker, ns: &NSWindow, webview: &NSView, key:
     }
 }
 
-/// The overlay page tells us which phase it is in; the magnifier only follows
-/// the cursor while the user is selecting.
 pub fn set_magnifier_phase(app: &AppHandle, select: bool) {
     app.state::<AppState>().magnifier_on.store(select, Ordering::Relaxed);
     let handle = app.clone();
@@ -1036,8 +738,6 @@ fn hide_magnifiers() {
     });
 }
 
-/// Watch local mouse events while a session is up and move the magnifier.
-/// The handler runs on the main thread (local monitors are dispatched there).
 fn install_magnifier(app: &AppHandle) {
     if EVENT_MONITOR.with(|m| m.borrow().is_some()) {
         return;
@@ -1045,14 +745,11 @@ fn install_magnifier(app: &AppHandle) {
     app.state::<AppState>().magnifier_on.store(true, Ordering::Relaxed);
     let handle = app.clone();
     let block = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
-        // SAFETY: the event is a live borrowed reference for this call.
         let event = unsafe { event.as_ref() };
         magnifier_track(&handle, event);
         event as *const NSEvent as *mut NSEvent
     });
     let mask = NSEventMask::MouseMoved | NSEventMask::LeftMouseDragged;
-    // SAFETY: the block stays valid for the monitor's lifetime (AppKit copies
-    // it) and we remove the monitor before the handle is dropped.
     let token = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &block) };
     EVENT_MONITOR.with(|m| *m.borrow_mut() = token);
     install_esc_monitor(app);
@@ -1088,11 +785,9 @@ fn remove_esc_monitor() {
     });
 }
 
-/// Main-thread teardown of the magnifier: monitor off, views hidden, pixels dropped.
 fn remove_magnifier_mt(app: &AppHandle) {
     EVENT_MONITOR.with(|m| {
         if let Some(token) = m.borrow_mut().take() {
-            // SAFETY: the token came from addLocalMonitor... and is still installed.
             unsafe { NSEvent::removeMonitor(&token) };
         }
     });
@@ -1105,46 +800,6 @@ fn remove_magnifier_mt(app: &AppHandle) {
     app.state::<AppState>().magnifier_on.store(false, Ordering::Relaxed);
 }
 
-struct Zoomed {
-    monitor_id: u32,
-    monitor_rect: Rect,
-    /// Output pixels; a square of `side * side * 4` bytes.
-    pixels: Vec<u8>,
-    side: u32,
-    /// RGB of the pixel under the cursor.
-    picked: [u8; 3],
-}
-
-/// Read what the magnifier should show. Pure pixel work, kept separate from
-/// the AppKit updates so the session lock is not held across them.
-fn zoom_at_cursor(gx: f64, gy: f64, session: &Session) -> Option<Zoomed> {
-    let frame = session.frames.iter().find(|f| f.monitor.rect.contains(gx, gy))?;
-    let s = frame.scale();
-    let (w, h) = (frame.width as i32, frame.height as i32);
-    let clamp_px = |v: f64, max: i32| (v.round() as i32).clamp(0, max - 1);
-    // The pixel under the cursor, and a centre that keeps the patch on-frame.
-    let (px, py) = (
-        clamp_px((gx - frame.monitor.rect.x) * s, w),
-        clamp_px((gy - frame.monitor.rect.y) * s, h),
-    );
-    let half = MAG_HALF as usize;
-    let patch = half * 2 + 1;
-    let (cx, cy) = (px.clamp(MAG_HALF, w - MAG_HALF - 1) as usize, py.clamp(MAG_HALF, h - MAG_HALF - 1) as usize);
-    // Output is MAG_CSS points at the display's scale, rounded to a whole
-    // number of blocks so every source pixel is the same size.
-    let side = (((MAG_CSS * s).round() as usize) / patch).max(1) * patch;
-    let pixels = capture::render_magnifier(&frame.rgba, frame.width, cx, cy, half, side)?;
-    let at = (py as usize * frame.width + px as usize) * 4;
-    Some(Zoomed {
-        monitor_id: frame.monitor.id,
-        monitor_rect: frame.monitor.rect,
-        pixels,
-        side: side as u32,
-        picked: [frame.rgba[at], frame.rgba[at + 1], frame.rgba[at + 2]],
-    })
-}
-
-/// The pointer position of `event` in global CoreGraphics coordinates.
 fn event_cg(event: &NSEvent) -> Option<(f64, f64)> {
     let Some(mtm) = MainThreadMarker::new() else { return None };
     let in_window = event.locationInWindow();
@@ -1162,12 +817,6 @@ fn magnifier_track(app: &AppHandle, event: &NSEvent) {
         hide_magnifiers();
         return;
     };
-    // The monitor runs inline with event delivery: everything below delays
-    // the pointermove the overlay webview is still waiting for. A 120 Hz
-    // pointer stream pays the zoom patch, the NSImage rebuild and two view
-    // moves on every event, and the selection box visibly trails the cursor
-    // during a drag. Cap the magnifier at ~30 updates/s; the events in
-    // between pass through untouched and the magnifier holds its last frame.
     let now = crate::util::now_ms() as u64;
     if now.saturating_sub(MAG_LAST_UPDATE.load(Ordering::Relaxed)) < 30 {
         return;
@@ -1206,8 +855,6 @@ fn magnifier_track(app: &AppHandle, event: &NSEvent) {
     let ns_image = NSImage::initWithCGImage_size(NSImage::alloc(), &image, CGSize::new(MAG_CSS, MAG_CSS));
     view.setImage(Some(&ns_image));
 
-    // Place it clear of the cursor, flipping sides near the screen edges.
-    // Monitor-local CSS coordinates, y growing downwards.
     let (w, h) = (zoomed.monitor_rect.w, zoomed.monitor_rect.h);
     let (css_x, css_y) = (gx - zoomed.monitor_rect.x, gy - zoomed.monitor_rect.y);
     let stack = MAG_CSS + MAG_LABEL_CSS;
@@ -1221,7 +868,6 @@ fn magnifier_track(app: &AppHandle, event: &NSEvent) {
     }
     left = left.clamp(4.0, (w - MAG_CSS - 4.0).max(4.0));
     top = top.clamp(4.0, (h - stack - 4.0).max(4.0));
-    // CSS (y down) → AppKit (y up, origin bottom-left): the label hangs below.
     let magnifier_y = h - top - MAG_CSS;
     view.setFrameOrigin(CGPoint { x: left, y: magnifier_y });
     label.setFrameOrigin(CGPoint { x: left, y: magnifier_y - MAG_LABEL_CSS });
@@ -1259,33 +905,6 @@ fn ensure_result_window(app: &AppHandle) -> Result<WebviewWindow, String> {
         .map_err(|e| format!("创建结果窗口失败：{e}"))
 }
 
-/// Place the result window just below the selection, above it when there is
-/// no room, always fully inside the monitor.
-fn result_frame(anchor: Option<(u32, Rect)>) -> Rect {
-    let (w, h) = RESULT_SIZE;
-    let monitors = capture::active_displays();
-    let Some((anchor_id, sel)) = anchor else {
-        return monitors
-            .first()
-            .map(|m| Rect::new(m.rect.center().0 - w / 2.0, m.rect.center().1 - h / 2.0, w, h))
-            .unwrap_or(Rect::new(100.0, 100.0, w, h));
-    };
-    let Some(monitor) = monitors.iter().find(|m| m.id == anchor_id).or_else(|| monitors.first()) else {
-        return Rect::new(sel.x, sel.y, w, h);
-    };
-    let r = monitor.rect;
-    let x = sel.x.clamp(r.x + 8.0, (r.right() - w - 8.0).max(r.x + 8.0));
-    let y = if sel.bottom() + 8.0 + h <= r.bottom() {
-        sel.bottom() + 8.0
-    } else if sel.y - 8.0 - h >= r.y {
-        sel.y - 8.0 - h
-    } else {
-        sel.y.clamp(r.y + 8.0, (r.bottom() - h - 8.0).max(r.y + 8.0))
-    };
-    Rect::new(x, y, w, h)
-}
-
-/// Show `payload` in the result window, near `anchor` (monitor id + selection).
 pub fn show_result(app: &AppHandle, payload: serde_json::Value, anchor: Option<(u32, Rect)>) {
     *lock(&app.state::<AppState>().pending_result) = Some(payload);
     let handle = app.clone();
@@ -1300,8 +919,6 @@ pub fn show_result(app: &AppHandle, payload: serde_json::Value, anchor: Option<(
         if let Some(ns) = ns_window(&window) {
             ns.setFrame_display(to_ns_rect(&result_frame(anchor)), false);
         }
-        // The self test keeps it hidden: the page still loads and takes the
-        // payload, and nothing pops up on the user's screen.
         if !handle.state::<AppState>().selftest {
             if let Err(e) = window.show() {
                 clog!("show result window: {e}");
@@ -1333,7 +950,6 @@ pub fn show_settings(app: &AppHandle) {
             },
         };
         let _ = window.unminimize();
-        // The self test drives the page in a hidden window instead.
         if !handle.state::<AppState>().selftest {
             if let Err(e) = window.show() {
                 clog!("show settings window: {e}");
@@ -1344,18 +960,11 @@ pub fn show_settings(app: &AppHandle) {
 }
 
 // ------------------------------------------------------------ self-test hooks
-//
-// The automated self test (`selftest.rs`) drives the real overlay windows
-// without needing screen-recording permission or the user's attention.
 
-/// Put `frames` on screen without taking focus from whatever the user is doing.
 pub(crate) fn present_for_test(app: &AppHandle, mode: Mode, frames: Vec<Frame>) {
     present_inner(app, mode, frames, None, false);
 }
 
-/// What is actually on screen for one overlay: window geometry, the view stack
-/// and how the webview and the frozen image are set up. This is what lets the
-/// self test check the things a user would see.
 pub(crate) fn overlay_report(app: &AppHandle, monitor_id: u32) -> serde_json::Value {
     use serde_json::json;
     let rect_json = |r: CGRect| json!({ "x": r.origin.x, "y": r.origin.y, "w": r.size.width, "h": r.size.height });
@@ -1391,11 +1000,7 @@ pub(crate) fn overlay_report(app: &AppHandle, monitor_id: u32) -> serde_json::Va
                             })
                             .unwrap_or(serde_json::Value::Null);
                     }
-                    // wry installs a WKWebView subclass (WryWebView).
                     if class.contains("WebView") {
-                        // Private, but KVC finds the `_drawsBackground` getter.
-                        // KVC raises an Objective-C exception for unknown keys;
-                        // catching it keeps the process alive.
                         let draws_background = objc2::exception::catch(std::panic::AssertUnwindSafe(|| {
                             view.valueForKey(&NSString::from_str("drawsBackground"))
                                 .and_then(|value| value.downcast::<NSNumber>().ok())
@@ -1410,30 +1015,20 @@ pub(crate) fn overlay_report(app: &AppHandle, monitor_id: u32) -> serde_json::Va
         })
         .unwrap_or_default();
     let magnifier = MAG_VIEWS.with(|views| {
-        views
-            .borrow()
-            .get(&key)
-            // `attached` matters: a view that was never added to the window is
-            // "not hidden" and still invisible.
-            .map(|view| {
-                // SAFETY: plain getter on a view we own a reference to.
-                let attached = unsafe { view.superview() }.is_some();
-                json!({ "hidden": view.isHidden(), "attached": attached, "frame": rect_json(view.frame()) })
-            })
+        views.borrow().get(&key).map(|view| {
+            let attached = unsafe { view.superview() }.is_some();
+            json!({ "hidden": view.isHidden(), "attached": attached, "frame": rect_json(view.frame()) })
+        })
     });
     let magnifier_label = MAG_LABELS.with(|labels| {
-        labels
-            .borrow()
-            .get(&key)
-            .map(|label| {
-                json!({
-                    "hidden": label.isHidden(),
-                    // SAFETY: plain getter on a view we own a reference to.
-                    "attached": unsafe { label.superview() }.is_some(),
-                    "frame": rect_json(label.frame()),
-                    "text": label.stringValue().to_string(),
-                })
+        labels.borrow().get(&key).map(|label| {
+            json!({
+                "hidden": label.isHidden(),
+                "attached": unsafe { label.superview() }.is_some(),
+                "frame": rect_json(label.frame()),
+                "text": label.stringValue().to_string(),
             })
+        })
     });
     json!({
         "frame": rect_json(window.frame()),
@@ -1448,9 +1043,6 @@ pub(crate) fn overlay_report(app: &AppHandle, monitor_id: u32) -> serde_json::Va
     })
 }
 
-/// Deliver a synthetic mouse event to the overlay, as if the pointer were at
-/// CSS `(x, y)` (monitor-local, y down). `kind` is one of `move`, `down`,
-/// `drag`, `up`.
 pub(crate) fn post_mouse(app: &AppHandle, monitor_id: u32, kind: &str, x: f64, y: f64) -> Result<(), String> {
     let Some(mtm) = MainThreadMarker::new() else {
         return Err("post_mouse must run on the main thread".to_string());
@@ -1463,7 +1055,6 @@ pub(crate) fn post_mouse(app: &AppHandle, monitor_id: u32, kind: &str, x: f64, y
         "up" => NSEventType::LeftMouseUp,
         _ => return Err(format!("unknown mouse event kind {kind}")),
     };
-    // AppKit wants window coordinates with the origin at the bottom-left.
     let content_height = window.contentView().map_or(0.0, |content| content.frame().size.height);
     let location = CGPoint::new(x, content_height - y);
     let click_count: isize = if matches!(kind, "down" | "up") { 1 } else { 0 };

@@ -7,15 +7,13 @@
 use std::sync::Arc;
 
 use base64::Engine as _;
-use objc2_core_foundation::CFRetained;
-use objc2_core_graphics::CGImage;
 use serde::Serialize;
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_dialog::DialogExt;
 
-use crate::capture::{self, Frame, IRect};
+use crate::capture::{self, Frame, IRect, PlatformImage};
 use crate::clipboard;
 use crate::clog;
 use crate::geo::Rect;
@@ -180,7 +178,7 @@ pub async fn save_region(window: WebviewWindow, app: AppHandle, rect: Rect, anno
 /// Show the save panel for an already-encoded PNG on the main thread, writing
 /// the file once the user picks a spot. `previous` is the app to hand focus
 /// back to after the panel closes.
-pub(crate) fn spawn_save_dialog(app: &AppHandle, png: Vec<u8>, default_name: String, previous: Option<i32>) {
+pub(crate) fn spawn_save_dialog(app: &AppHandle, png: Vec<u8>, default_name: String, previous: Option<overlay::PreviousFocus>) {
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
         let dir = lock(&handle.state::<AppState>().settings)
@@ -256,7 +254,7 @@ struct Prepared {
 
 /// One in-process recognition attempt on the blocking pool, timed.
 async fn recognize_pass(
-    image: CFRetained<CGImage>,
+    image: PlatformImage,
     langs: Vec<String>,
     level: ocr::Level,
     cpu_only: bool,
@@ -295,18 +293,18 @@ async fn recognize_via_helper_pass(
     .map_err(|e| e.to_string())?
 }
 
+#[cfg(target_os = "macos")]
 const HUNG_MSG: &str = "文字识别超时：系统的识别服务暂时没有响应（macOS 偶发问题）。请按 Esc 关闭后重试；反复出现时重启 Cuting 或电脑可恢复。";
+#[cfg(not(target_os = "macos"))]
+const HUNG_MSG: &str = "文字识别超时：系统识别服务暂时没有响应。请按 Esc 关闭后重试；反复出现时重启 Cuting 可恢复。";
 const SLOW_AFTER: std::time::Duration = std::time::Duration::from_secs(15);
 const HANG_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
 const HELPER_AFTER: std::time::Duration = std::time::Duration::from_secs(25);
 const DEFAULT_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(15);
 const FAST_AFTER: std::time::Duration = std::time::Duration::from_secs(15);
 
-/// Recover from an in-process Vision error or hang: first try an isolated
-/// `--ocr-helper` subprocess (fresh Vision session, full Accurate CJK/Latin
-/// quality), then fall back to the Fast level as a last resort.
 async fn recover_ocr(
-    image: CFRetained<CGImage>,
+    image: PlatformImage,
     rgba: Arc<PixelBuf>,
     width: u32,
     height: u32,
@@ -340,7 +338,7 @@ async fn recover_ocr(
 /// 3. On timeout (or during cooldown): route to the isolated helper first so
 ///    CJK accuracy is preserved, falling back to Fast only if the helper fails.
 async fn run_ocr_staged(
-    image: CFRetained<CGImage>,
+    image: PlatformImage,
     rgba: Arc<PixelBuf>,
     width: u32,
     height: u32,
@@ -584,9 +582,11 @@ pub struct LangInfo {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppInfo {
+    pub platform: &'static str,
     pub settings: settings::Settings,
     pub langs: Vec<LangInfo>,
     pub ocr_languages: Vec<LangInfo>,
+    pub ocr_available_languages: Vec<String>,
     pub screen_capture_allowed: bool,
     pub default_save_dir: String,
     pub log_file: String,
@@ -596,9 +596,11 @@ pub struct AppInfo {
 #[tauri::command]
 pub fn get_app_info(state: State<'_, AppState>) -> AppInfo {
     AppInfo {
+        platform: std::env::consts::OS,
         settings: lock(&state.settings).clone(),
         langs: translate::LANGS.iter().map(|l| LangInfo { code: l.code, name: l.zh }).collect(),
         ocr_languages: ocr::OCR_LANGUAGES.iter().map(|(code, name)| LangInfo { code, name }).collect(),
+        ocr_available_languages: ocr::available_languages(),
         screen_capture_allowed: capture::screen_capture_allowed(),
         default_save_dir: settings::default_save_dir().to_string_lossy().into_owned(),
         log_file: crate::util::log_file_path().to_string_lossy().into_owned(),
@@ -629,7 +631,11 @@ fn validate_hotkey(combo: &str) -> Result<(), String> {
         .map_err(|_| format!("无法识别快捷键「{combo}」"))?;
     // A bare letter or digit would be taken from every other app while typing.
     if shortcut.mods.is_empty() && types_on_its_own(&shortcut.key) {
-        return Err(format!("快捷键「{combo}」需要至少一个修饰键（⌘ ⌥ ⌃ ⇧），否则会影响日常打字"));
+        #[cfg(target_os = "macos")]
+        let mods_hint = "⌘ ⌥ ⌃ ⇧";
+        #[cfg(not(target_os = "macos"))]
+        let mods_hint = "Ctrl / Alt / Shift / Win";
+        return Err(format!("快捷键「{combo}」需要至少一个修饰键（{mods_hint}），否则会影响日常打字"));
     }
     Ok(())
 }

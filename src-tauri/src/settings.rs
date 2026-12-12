@@ -89,7 +89,31 @@ pub fn save_to_disk(app: &AppHandle, settings: &Settings) -> Result<(), String> 
 }
 
 pub fn default_save_dir() -> PathBuf {
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Pictures/cuting")).unwrap_or_else(std::env::temp_dir)
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::System::Com::CoTaskMemFree;
+        use windows::Win32::UI::Shell::{FOLDERID_Pictures, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+        // SAFETY: `SHGetKnownFolderPath` allocates a wide string freed via `CoTaskMemFree`.
+        let known = unsafe {
+            SHGetKnownFolderPath(&FOLDERID_Pictures, KF_FLAG_DEFAULT, None).ok().map(|pwstr| {
+                let s = pwstr.to_string().unwrap_or_default();
+                CoTaskMemFree(Some(pwstr.0.cast()));
+                s
+            })
+        };
+        if let Some(dir) = known.filter(|d| !d.is_empty()) {
+            return PathBuf::from(dir).join("cuting");
+        }
+        std::env::var_os("USERPROFILE")
+            .map(|h| PathBuf::from(h).join("Pictures").join("cuting"))
+            .unwrap_or_else(std::env::temp_dir)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join("Pictures/cuting"))
+            .unwrap_or_else(std::env::temp_dir)
+    }
 }
 
 #[cfg(test)]

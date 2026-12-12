@@ -1,38 +1,84 @@
-//! Large pixel buffer backed by anonymous `mmap` on macOS.
+//! Large pixel buffer backed by OS virtual-memory pages (`mmap` on macOS,
+//! `VirtualAlloc` on Windows).
 //!
-//! Why not plain `Vec<u8>`? On Apple Silicon macOS 15+, `xzone malloc` keeps
-//! freed multi-megabyte buffers (5K display frames, pinned screenshots,
-//! stitched long-screenshot canvases) in `Malloc Large (empty)` and ignores
-//! `malloc_zone_pressure_relief`, leaving 100–200 MB of dirty footprint after
-//! every screenshot or closed pin. Anonymous `mmap` + `munmap` returns 100% of
-//! physical pages directly to the XNU kernel the moment the buffer drops.
+//! Why not plain `Vec<u8>`? Multi-megabyte buffers (5K display frames, pinned
+//! screenshots, stitched long-screenshot canvases) can linger in allocator
+//! caches (`xzone malloc` on macOS 15+, CRT heap segments on Windows), leaving
+//! 100–200 MB of dirty footprint after every screenshot or closed pin. Direct
+//! virtual page allocations return 100% of physical pages to the OS kernel the
+//! moment the buffer drops.
 
 use std::fmt;
 use std::ops::{Deref, DerefMut};
 use std::ptr::{self, NonNull};
 
-/// Threshold above which buffers use `mmap`/`munmap` directly instead of the
+/// Threshold above which buffers use direct OS virtual memory instead of the
 /// system allocator. Keeps small test buffers and thumbnails cheap while
-/// routing every real display frame, pin, and PNG decode buffer through `mmap`.
+/// routing every real display frame, pin, and PNG decode buffer through OS pages.
 const MMAP_THRESHOLD: usize = 256 * 1024;
 
-// macOS <sys/mman.h> constants.
-const PROT_READ: i32 = 0x01;
-const PROT_WRITE: i32 = 0x02;
-const MAP_PRIVATE: i32 = 0x0002;
-const MAP_ANON: i32 = 0x1000;
-const MAP_FAILED: *mut std::ffi::c_void = !0usize as *mut std::ffi::c_void;
+#[cfg(unix)]
+mod os_vm {
+    use std::ptr;
 
-unsafe extern "C" {
-    fn mmap(
-        addr: *mut std::ffi::c_void,
-        len: usize,
-        prot: i32,
-        flags: i32,
-        fd: i32,
-        offset: i64,
-    ) -> *mut std::ffi::c_void;
-    fn munmap(addr: *mut std::ffi::c_void, len: usize) -> i32;
+    const PROT_READ: i32 = 0x01;
+    const PROT_WRITE: i32 = 0x02;
+    const MAP_PRIVATE: i32 = 0x0002;
+    #[cfg(target_os = "macos")]
+    const MAP_ANON: i32 = 0x1000;
+    #[cfg(not(target_os = "macos"))]
+    const MAP_ANON: i32 = 0x0020;
+    const MAP_FAILED: *mut std::ffi::c_void = !0usize as *mut std::ffi::c_void;
+
+    unsafe extern "C" {
+        fn mmap(
+            addr: *mut std::ffi::c_void,
+            len: usize,
+            prot: i32,
+            flags: i32,
+            fd: i32,
+            offset: i64,
+        ) -> *mut std::ffi::c_void;
+        fn munmap(addr: *mut std::ffi::c_void, len: usize) -> i32;
+    }
+
+    pub unsafe fn alloc_zeroed(cap: usize) -> Option<ptr::NonNull<u8>> {
+        // SAFETY: anonymous private read-write mapping; kernel hands back zeroed pages.
+        let raw = unsafe { mmap(ptr::null_mut(), cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0) };
+        if raw == MAP_FAILED || raw.is_null() {
+            None
+        } else {
+            ptr::NonNull::new(raw.cast::<u8>())
+        }
+    }
+
+    pub unsafe fn free(ptr: ptr::NonNull<u8>, cap: usize) {
+        // SAFETY: `ptr` came from `mmap` with length `cap` and is unmapped exactly once.
+        unsafe {
+            munmap(ptr.as_ptr().cast(), cap);
+        }
+    }
+}
+
+#[cfg(windows)]
+mod os_vm {
+    use std::ptr;
+    use windows::Win32::System::Memory::{
+        VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
+    };
+
+    pub unsafe fn alloc_zeroed(cap: usize) -> Option<ptr::NonNull<u8>> {
+        // SAFETY: `VirtualAlloc` with `MEM_COMMIT | MEM_RESERVE` returns zero-initialized pages.
+        let raw = unsafe { VirtualAlloc(None, cap, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
+        ptr::NonNull::new(raw.cast::<u8>())
+    }
+
+    pub unsafe fn free(ptr: ptr::NonNull<u8>, _cap: usize) {
+        // SAFETY: `ptr` came from `VirtualAlloc` and `dwSize = 0` with `MEM_RELEASE` frees the entire region.
+        unsafe {
+            let _ = VirtualFree(ptr.as_ptr().cast(), 0, MEM_RELEASE);
+        }
+    }
 }
 
 enum Storage {
@@ -49,9 +95,9 @@ impl Drop for Storage {
     fn drop(&mut self) {
         if let Storage::Mmap { ptr, cap, .. } = *self {
             if cap > 0 {
-                // SAFETY: `ptr` came from `mmap` with length `cap` and is unmapped exactly once.
+                // SAFETY: `ptr` came from `os_vm::alloc_zeroed(cap)` and is freed exactly once.
                 unsafe {
-                    munmap(ptr.as_ptr().cast(), cap);
+                    os_vm::free(ptr, cap);
                 }
             }
         }
@@ -79,15 +125,13 @@ impl PixelBuf {
 
     fn alloc_mmap(len: usize, cap: usize) -> Self {
         let cap = cap.max(len).max(MMAP_THRESHOLD);
-        // SAFETY: anonymous private read-write mapping; kernel hands back zeroed pages.
-        let raw = unsafe { mmap(ptr::null_mut(), cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0) };
-        if raw == MAP_FAILED || raw.is_null() {
+        // SAFETY: OS virtual allocation returns zero-initialized pages.
+        let Some(ptr) = (unsafe { os_vm::alloc_zeroed(cap) }) else {
             // Extreme fallback: fall back to heap rather than aborting.
             let mut v = vec![0u8; len];
             v.reserve(cap.saturating_sub(len));
             return Self { storage: Storage::Heap(v) };
-        }
-        let ptr = NonNull::new(raw.cast::<u8>()).expect("non-null mmap pointer");
+        };
         Self { storage: Storage::Mmap { ptr, len, cap } }
     }
 

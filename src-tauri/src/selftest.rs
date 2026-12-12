@@ -16,10 +16,15 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[cfg(target_os = "macos")]
 use block2::RcBlock;
+#[cfg(target_os = "macos")]
 use objc2::rc::Retained;
-use objc2_app_kit::{NSBitmapImageRep, NSBitmapImageFileType, NSImage};
+#[cfg(target_os = "macos")]
+use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSImage};
+#[cfg(target_os = "macos")]
 use objc2_foundation::{NSDictionary, NSError};
+#[cfg(target_os = "macos")]
 use objc2_web_kit::WKWebView;
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager};
@@ -187,6 +192,7 @@ fn click(app: &AppHandle, monitor: u32, at: (f64, f64)) -> Result<(), String> {
 
 // ---------------------------------------------------------------- evidence
 
+#[cfg(target_os = "macos")]
 fn png_bytes(image: &NSImage) -> Result<Vec<u8>, String> {
     let tiff = image.TIFFRepresentation().ok_or("snapshot has no TIFF representation")?;
     let rep = NSBitmapImageRep::imageRepWithData(&tiff).ok_or("snapshot has no bitmap representation")?;
@@ -199,7 +205,8 @@ fn png_bytes(image: &NSImage) -> Result<Vec<u8>, String> {
 }
 
 /// Screenshot of the page's own drawing (selection, toolbar, …), returned as
-/// RGBA plus the composited preview over the frozen frame.
+/// PNG bytes.
+#[cfg(target_os = "macos")]
 fn page_snapshot(app: &AppHandle, monitor: u32) -> Result<Vec<u8>, String> {
     let (tx, rx) = mpsc::channel::<Result<usize, String>>();
     let request_tx = tx.clone();
@@ -207,20 +214,16 @@ fn page_snapshot(app: &AppHandle, monitor: u32) -> Result<Vec<u8>, String> {
         let requested = (move || {
             let ns = overlay::ns_window_of(app, monitor).ok_or("no NSWindow")?;
             let view = overlay::webview_ns_view(&ns).ok_or("no webview view")?;
-            // The webview is a WKWebView (wry's subclass of it).
             let webview = Retained::as_ptr(&view).cast::<WKWebView>() as *mut WKWebView;
             let tx = request_tx.clone();
             let block = RcBlock::new(move |image: *mut NSImage, error: *mut NSError| {
                 let result = if image.is_null() {
                     Err(unsafe { error_text(error) })
                 } else {
-                    // SAFETY: retained on WebKit's thread before its pool drains.
                     Ok(Retained::into_raw(unsafe { Retained::retain(image) }.expect("live snapshot")) as usize)
                 };
                 let _ = tx.send(result);
             });
-            // SAFETY: `webview` is the live WKWebView owned by the window.
-            // An Objective-C exception here would abort the process, so catch it.
             objc2::exception::catch(std::panic::AssertUnwindSafe(|| unsafe {
                 (*webview).takeSnapshotWithConfiguration_completionHandler(None, &block)
             }))
@@ -233,17 +236,21 @@ fn page_snapshot(app: &AppHandle, monitor: u32) -> Result<Vec<u8>, String> {
     })?;
     let ptr = rx.recv_timeout(Duration::from_secs(10)).map_err(|_| "the page snapshot timed out".to_string())??;
     on_main(app, move |_| {
-        // SAFETY: the +1 reference retained in the completion handler.
         let image = unsafe { Retained::from_raw(ptr as *mut NSImage) }.expect("live snapshot");
         png_bytes(&image)
     })?
 }
 
+#[cfg(not(target_os = "macos"))]
+fn page_snapshot(_app: &AppHandle, _monitor: u32) -> Result<Vec<u8>, String> {
+    Err("page snapshot is only implemented on macOS".to_string())
+}
+
+#[cfg(target_os = "macos")]
 unsafe fn error_text(error: *mut NSError) -> String {
     if error.is_null() {
         return "未知错误".to_string();
     }
-    // SAFETY: the caller guarantees `error` is a live NSError.
     let e = unsafe { &*error };
     e.localizedDescription().to_string()
 }
@@ -928,9 +935,12 @@ fn drive_scroll(app: &AppHandle) -> Value {
     crate::scroll::cancel(app);
     let _ = on_main(app, |app| {
         if let Some(window) = app.get_webview_window(crate::scroll::DRIVER_LABEL) {
+            #[cfg(target_os = "macos")]
             if let Some(ns) = crate::overlay::ns_window(&window) {
                 ns.orderOut(None);
             }
+            #[cfg(not(target_os = "macos"))]
+            let _ = window.hide();
         }
     });
     let (n, ok, d) = step("cleanup", true, json!({ "cancelled": true }));

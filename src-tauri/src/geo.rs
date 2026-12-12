@@ -1,10 +1,10 @@
 //! Plain-data geometry shared with the frontend.
 //!
 //! All rectangles are "logical points" unless the name says otherwise. Global
-//! coordinates use the CoreGraphics convention: origin at the top-left corner
-//! of the main display, y grows downwards.
+//! coordinates use a top-left origin on the main display, y growing downwards.
 
-use objc2_core_foundation::{CGRect, CGPoint, CGSize};
+#[cfg(target_os = "macos")]
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -21,10 +21,12 @@ impl Rect {
         Self { x, y, w, h }
     }
 
+    #[cfg(target_os = "macos")]
     pub fn from_cg(r: CGRect) -> Self {
         Self::new(r.origin.x, r.origin.y, r.size.width, r.size.height)
     }
 
+    #[cfg(target_os = "macos")]
     pub fn to_cg(&self) -> CGRect {
         cg_rect(self.x, self.y, self.w, self.h)
     }
@@ -71,6 +73,7 @@ impl Rect {
 }
 
 /// Build a CoreGraphics rect without depending on constructor helpers.
+#[cfg(target_os = "macos")]
 pub fn cg_rect(x: f64, y: f64, w: f64, h: f64) -> CGRect {
     CGRect {
         origin: CGPoint { x, y },

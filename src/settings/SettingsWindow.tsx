@@ -11,7 +11,17 @@ const MODIFIER_KEYS = new Set(['Shift', 'Control', 'Alt', 'Meta', 'CapsLock', 'F
  * macOS (like Safari) does not give a button focus when it is clicked, so a
  * listener on the button never hears the keys it is waiting for.
  */
-function HotkeyRecorder({ label, value, onChange }: { label: string; value: string; onChange: (combo: string) => void }) {
+function HotkeyRecorder({
+  label,
+  value,
+  isWin,
+  onChange,
+}: {
+  label: string;
+  value: string;
+  isWin: boolean;
+  onChange: (combo: string) => void;
+}) {
   const [recording, setRecording] = useState(false);
   // The latest `onChange`, for an effect that outlives the render that created it.
   const onChangeRef = useRef(onChange);
@@ -36,7 +46,7 @@ function HotkeyRecorder({ label, value, onChange }: { label: string; value: stri
       if (e.ctrlKey) mods.push('Ctrl');
       if (e.altKey) mods.push('Alt');
       if (e.shiftKey) mods.push('Shift');
-      if (e.metaKey) mods.push('Cmd');
+      if (e.metaKey) mods.push(isWin ? 'Super' : 'Cmd');
       onChangeRef.current([...mods, e.code].join('+'));
       setRecording(false);
     };
@@ -50,7 +60,7 @@ function HotkeyRecorder({ label, value, onChange }: { label: string; value: stri
       window.removeEventListener('keydown', onKeyDown, true);
       window.removeEventListener('pointerdown', onPointerDown, true);
     };
-  }, [recording]);
+  }, [recording, isWin]);
 
   return (
     <label className="field">
@@ -187,17 +197,19 @@ export function SettingsWindow() {
   const provider = translator.provider;
   const installing = update.state === 'installing';
   const updateVersion = update.info?.version;
+  const isWin = info.platform === 'windows';
+  const modHint = isWin ? 'Ctrl / Alt / Shift / Win' : '⌘ ⌥ ⌃ ⇧';
 
   return (
     <div className="page">
       <div className="settings">
         <h2>截图</h2>
         <section className="card">
-          <HotkeyRecorder label="截图" value={settings.hotkeys.shot} onChange={(v) => patch({ hotkeys: { ...settings.hotkeys, shot: v } })} />
-          <HotkeyRecorder label="提取文字" value={settings.hotkeys.ocr} onChange={(v) => patch({ hotkeys: { ...settings.hotkeys, ocr: v } })} />
-          <HotkeyRecorder label="截图翻译" value={settings.hotkeys.translate} onChange={(v) => patch({ hotkeys: { ...settings.hotkeys, translate: v } })} />
-          <HotkeyRecorder label="剪贴板贴图" value={settings.hotkeys.pin} onChange={(v) => patch({ hotkeys: { ...settings.hotkeys, pin: v } })} />
-          <span className="note">点击快捷键后直接按下新的组合键，至少带一个修饰键（⌘ ⌥ ⌃ ⇧）。退格清除，Esc 取消。改完在底部保存。</span>
+          <HotkeyRecorder label="截图" value={settings.hotkeys.shot} isWin={isWin} onChange={(v) => patch({ hotkeys: { ...settings.hotkeys, shot: v } })} />
+          <HotkeyRecorder label="提取文字" value={settings.hotkeys.ocr} isWin={isWin} onChange={(v) => patch({ hotkeys: { ...settings.hotkeys, ocr: v } })} />
+          <HotkeyRecorder label="截图翻译" value={settings.hotkeys.translate} isWin={isWin} onChange={(v) => patch({ hotkeys: { ...settings.hotkeys, translate: v } })} />
+          <HotkeyRecorder label="剪贴板贴图" value={settings.hotkeys.pin} isWin={isWin} onChange={(v) => patch({ hotkeys: { ...settings.hotkeys, pin: v } })} />
+          <span className="note">点击快捷键后直接按下新的组合键，至少带一个修饰键（{modHint}）。退格清除，Esc 取消。改完在底部保存。</span>
           <label className="field">
             <span>保存位置</span>
             <span className="dir">
@@ -243,7 +255,13 @@ export function SettingsWindow() {
                 </label>
               ))}
             </div>
-            <span className="note">不选任何语言时自动检测。识别中文 + 英文混排建议保持「简体中文 + 英语」。</span>
+            <span className="note">
+              {isWin
+                ? info.ocrAvailableLanguages.length > 0
+                  ? `离线识别使用 Windows 内置 OCR（当前系统已安装：${info.ocrAvailableLanguages.join('、')}）。中文 + 英文混排建议保持「简体中文 + 英语」。`
+                  : '未检测到 Windows 离线 OCR 语言包：请在 Windows「设置 → 时间和语言 → 语言和区域」中添加中文或英语语言包。'
+                : '不选任何语言时自动检测。识别中文 + 英文混排建议保持「简体中文 + 英语」。'}
+            </span>
           </div>
         </section>
 
@@ -444,31 +462,46 @@ export function SettingsWindow() {
           </div>
           {update.state === 'available' && update.info?.notes ? <div className="note pre-line">{update.info.notes}</div> : null}
           <div className="note">
-            更新包带签名校验，只接受项目发布的内容；安装后自动重启，屏幕录制等授权不受影响。
+            {isWin
+              ? '更新包带签名校验，只接受项目发布的内容；安装后自动重启。'
+              : '更新包带签名校验，只接受项目发布的内容；安装后自动重启，屏幕录制等授权不受影响。'}
           </div>
         </section>
 
-        <h2>权限</h2>
-        <section className="card">
-          <div className="field">
-            <span>屏幕录制</span>
-            {permission ? (
-              <span className="ok">已授权</span>
-            ) : (
-              <>
-                <span className="warn">未授权，截图无法使用</span>
-                <button className="btn" onClick={() => void call('open_screen_settings').catch(() => {})}>打开系统设置</button>
-              </>
-            )}
-            {/* The status is a snapshot from when the window opened. */}
-            <button className="btn" onClick={() => void call<boolean>('screen_capture_allowed').then(setPermission).catch(() => {})}>
-              重新检查
-            </button>
-          </div>
-          <div className="note">
-            日志文件：{info.logFile} · 版本 v{info.version}
-          </div>
-        </section>
+        {isWin ? (
+          <>
+            <h2>关于</h2>
+            <section className="card">
+              <div className="note">
+                日志文件：{info.logFile} · 版本 v{info.version}
+              </div>
+            </section>
+          </>
+        ) : (
+          <>
+            <h2>权限</h2>
+            <section className="card">
+              <div className="field">
+                <span>屏幕录制</span>
+                {permission ? (
+                  <span className="ok">已授权</span>
+                ) : (
+                  <>
+                    <span className="warn">未授权，截图无法使用</span>
+                    <button className="btn" onClick={() => void call('open_screen_settings').catch(() => {})}>打开系统设置</button>
+                  </>
+                )}
+                {/* The status is a snapshot from when the window opened. */}
+                <button className="btn" onClick={() => void call<boolean>('screen_capture_allowed').then(setPermission).catch(() => {})}>
+                  重新检查
+                </button>
+              </div>
+              <div className="note">
+                日志文件：{info.logFile} · 版本 v{info.version}
+              </div>
+            </section>
+          </>
+        )}
 
         {/* Stays in view however far down the page has scrolled. */}
         <div className="actions">

@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
-import { call } from '../lib/ipc';
+import { call, isWindows } from '../lib/ipc';
 
 /**
  * Live state of the scroll capture, pushed by Rust on every stitch and pulled
@@ -226,7 +226,7 @@ export function ScrollPanel() {
           贴图 (P)
         </button>
         <button onClick={save} disabled={!progress || busy}>
-          保存 (⌘S)
+          {isWindows() ? '保存 (Ctrl+S)' : '保存 (⌘S)'}
         </button>
         <button onClick={cancel} disabled={busy}>
           取消 (Esc)

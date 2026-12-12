@@ -3,24 +3,26 @@
 [![Release](https://img.shields.io/github/v/release/LZH0713/cuting?include_prereleases)](https://github.com/LZH0713/cuting/releases/latest)
 [![Build](https://github.com/LZH0713/cuting/actions/workflows/release.yml/badge.svg)](https://github.com/LZH0713/cuting/actions/workflows/release.yml)
 
-轻量的 macOS 截图工具：框选 → 复制/保存，可选提取文字（OCR）和翻译。
-Tauri + Rust + React，安装包约 7 MB，OCR 走 Apple Vision（离线、免费）。
+轻量的 macOS / Windows 截图工具：框选 → 复制/保存，可选提取文字（OCR）和翻译。
+Tauri + Rust + React，安装包约 7 MB，OCR 走系统原生引擎（macOS Apple Vision / Windows `Windows.Media.Ocr`，离线、免费）。
 
 <p align="center"><img src="docs/screenshot.png" width="640" alt="选区界面（自测合成画面上的真实 UI）"></p>
 
 ## 功能
 
-- **截图**：全局快捷键框选（默认 `Alt+A`），多显示器、Retina 原生分辨率、sRGB
-- **选区**：拖拽框选、单击自动吸附窗口、8 向手柄微调、放大镜（十字线 + `#RRGGBB` 取色）
+- **截图**：全局快捷键框选（默认 `Alt+A`），多显示器、HiDPI / Retina 原生分辨率、sRGB
+- **选区**：拖拽框选、单击自动吸附窗口（macOS CoreGraphics / Windows DWM 视觉边界）、8 向手柄微调、原生放大镜（十字线 + `#RRGGBB` 取色）
 - **工具条**：选区右下角直接复制（Enter）、贴图（P）、保存 PNG、标注、长截图、提取文字、翻译；右键逐步退出
-- **贴图（钉在桌面）**：支持选区贴图、长截图贴图与剪贴板贴图（默认快捷键 `Alt+Shift+P`）；原生置顶悬浮、拖拽移动、滚轮/角标缩放、`Option/Shift + 滚轮` 调透明度、旋转/翻转、收起缩略图、鼠标穿透、右键菜单与直接 OCR/翻译/复制/保存
-- **OCR**：Apple Vision，离线识别中英文混排；结果可编辑后复制
+- **贴图（钉在桌面）**：支持选区贴图、长截图贴图与剪贴板贴图（默认快捷键 `Alt+Shift+P`）；macOS 纯原生 AppKit / Windows 纯原生 Win32 置顶悬浮窗（零 WebView 进程）、拖拽移动、滚轮/角标缩放、`Option/Alt/Shift + 滚轮` 调透明度、旋转/翻转、收起缩略图、鼠标穿透、右键菜单与直接 OCR/翻译/复制/保存
+- **OCR**：macOS Apple Vision / Windows `Windows.Media.Ocr`，离线识别中英文混排；结果可编辑后复制
 - **翻译**：有道翻译（官方接口，国内直连）/ Google（免配置）/ DeepL / 百度 / OpenAI 兼容接口
-- **剪贴板**：图片按屏幕逻辑尺寸写入，贴进备忘录/Pages/Word 不会变大
-- **更新**：设置内一键检查/安装，更新包带 minisign 签名校验，更新不丢失系统授权
-- 菜单栏常驻（无 Dock 图标），单实例运行
+- **剪贴板**：图片按屏幕逻辑尺寸（DPI / 点尺寸）写入，贴进备忘录/Pages/Word 不会变大
+- **更新**：设置内一键检查/安装，更新包带 minisign 签名校验（macOS 更新不丢失系统授权，Windows 自动调用 NSIS 静默升级）
+- 菜单栏 / 系统托盘常驻（无 Dock / 任务栏图标），单实例运行
 
 ## 安装
+
+### macOS
 
 从 [Releases](https://github.com/LZH0713/cuting/releases/latest) 下载 `Cuting-macOS-arm64.zip`（Apple Silicon，macOS 14+），解压后拖进「应用程序」。
 
@@ -28,17 +30,26 @@ Tauri + Rust + React，安装包约 7 MB，OCR 走 Apple Vision（离线、免�
 
 未签名构建或绕过 Gatekeeper：`xattr -dr com.apple.quarantine Cuting.app`。
 
+### Windows
+
+支持 Windows 10（2004+）/ Windows 11（x64），从 [Releases](https://github.com/LZH0713/cuting/releases/latest) 下载：
+
+- **安装包（推荐，支持应用内自动更新）**：`Cuting-Windows-x64-setup.exe`
+- **绿色便携版（免安装）**：`Cuting-Windows-x64-portable.zip`，解压后运行 `Cuting.exe`
+
+Windows 无需额外录屏权限，离线 OCR 使用系统内置的 `Windows.Media.Ocr`（中文版 Windows 默认包含中英文语言包；如需识别其他语言，可在 Windows「设置 → 时间和语言 → 语言和区域」中添加对应语言包）。
+
 ## 隐私
 
-截图数据不上传：OCR 在本机（Apple Vision）；翻译请求只发给你选择的翻译服务；翻译服务的密钥只保存在本机设置文件里；无遥测。
+截图数据不上传：OCR 在本机（Apple Vision / Windows 内置 OCR）；翻译请求只发给你选择的翻译服务；翻译服务的密钥只保存在本机设置文件里；无遥测。
 
 ## 开发
 
 ```sh
 npm install
-npm run tauri dev      # 开发模式
-npm run tauri build    # 打包 → src-tauri/target/release/bundle/macos/
-npm run sign           # 用 Apple Development 证书签名（见下）
+npm run tauri dev      # 开发模式（macOS / Windows 通用）
+npm run tauri build    # 打包 → macOS: bundle/macos/  |  Windows: bundle/nsis/
+npm run sign           # macOS 用 Apple Development 证书签名（见下）
 ```
 
 测试：
@@ -97,17 +108,18 @@ CUTING_SELFTEST_OUT=/tmp/cuting-pin CUTING_SELFTEST_SCOPE=pin \
 
 ```
 src-tauri/src/
-  capture.rs    ScreenCaptureKit 抓屏、显示器/窗口几何、PNG 编解码、放大镜渲染
-  overlay.rs    覆盖层窗口生命周期、热键、原生放大镜、AppKit 胶水
-  pin.rs        纯原生 AppKit 悬浮贴图窗（无 WebView，SF Symbols 悬浮条、零拷贝 CGImage）
-  mem.rs        基于 mmap/munmap 的大像素缓冲（释放即归还内核，避免 xzone 缓存滞留）
-  clipboard.rs  按逻辑尺寸读写剪贴板图片
-  ocr.rs        Vision 文字识别 + 行合并
+  capture/      macOS ScreenCaptureKit / Windows GDI+DWM 抓屏、显示器与窗口几何、PNG 编解码、放大镜渲染
+  overlay/      覆盖层生命周期、热键、原生冻结底图与放大镜（AppKit / Win32）
+  pin/          纯原生悬浮贴图窗（零 WebView：macOS AppKit / Windows Win32）
+  mem.rs        基于 mmap (macOS) / VirtualAlloc (Windows) 的大像素缓冲（释放即归还内核）
+  clipboard/    按逻辑尺寸/DPI 读写剪贴板图片（NSPasteboard / PNG+CF_DIB+WIC）
+  ocr/          系统离线文字识别（Apple Vision / Windows.Media.Ocr）+ 行合并与中英空格修正
+  scroll.rs     手动滚动长截图拼接引擎与防采集浮窗
   translate.rs  翻译服务（v3 签名等各响应格式的纯函数解析器）
   proxy.rs      代理配置、HTTP 客户端、连接测试、本地代理端口探测
   settings.rs   设置持久化
   commands.rs   IPC 命令（前端 ↔ Rust）
-  tray.rs       菜单栏图标与菜单
+  tray.rs       菜单栏 / 系统托盘图标与菜单
   selftest.rs   界面自测（环境变量开启）
   geo.rs util.rs
 src/

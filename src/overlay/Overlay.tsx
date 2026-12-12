@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
-import { call, type Rect, type StartPayload } from '../lib/ipc';
+import { call, isWindows, type Rect, type StartPayload } from '../lib/ipc';
 import { Annotator, COLOR_PRESETS, TEXT_SIZES, WIDTH_PRESETS, type AnnoTool } from './annotate';
 import { applyDrag, clamp, cropPixelBounds, MIN_SELECTION as MIN, windowAt, type Drag } from './geometry';
 
@@ -773,9 +773,23 @@ export function Overlay({ monitorId }: { monitorId: number }) {
       updateCounts();
       return;
     }
+    if ((e.key === 'y' || e.key === 'Y') && e.ctrlKey && !e.metaKey && annoToolRef.current) {
+      e.preventDefault();
+      annoRef.current?.redo();
+      updateCounts();
+      return;
+    }
     if (e.key === 'Enter') {
       const sel = selRef.current;
       if (sel && sel.w >= MIN && sel.h >= MIN) runAction(p.mode === 'shot' ? 'copy' : p.mode);
+      return;
+    }
+    if ((e.key === 'c' || e.key === 'C') && (e.metaKey || e.ctrlKey) && !e.altKey && !textEditRef.current) {
+      const sel = selRef.current;
+      if (sel && sel.w >= MIN && sel.h >= MIN) {
+        e.preventDefault();
+        runAction('copy');
+      }
       return;
     }
     if ((e.key === 'p' || e.key === 'P') && !e.metaKey && !e.ctrlKey && !e.altKey && !textEditRef.current) {
@@ -977,10 +991,10 @@ export function Overlay({ monitorId }: { monitorId: number }) {
               </button>
             ))}
             <span className="tool-sep" />
-            <button className="tool" title="撤销 (⌘Z)" disabled={annoCounts.undo === 0} onClick={() => { annoRef.current?.undo(); updateCounts(); }}>
+            <button className="tool" title={isWindows() ? '撤销 (Ctrl+Z)' : '撤销 (⌘Z)'} disabled={annoCounts.undo === 0} onClick={() => { annoRef.current?.undo(); updateCounts(); }}>
               <Icon name="undo" />
             </button>
-            <button className="tool" title="重做 (⇧⌘Z)" disabled={annoCounts.redo === 0} onClick={() => { annoRef.current?.redo(); updateCounts(); }}>
+            <button className="tool" title={isWindows() ? '重做 (Ctrl+Shift+Z / Ctrl+Y)' : '重做 (⇧⌘Z)'} disabled={annoCounts.redo === 0} onClick={() => { annoRef.current?.redo(); updateCounts(); }}>
               <Icon name="redo" />
             </button>
             <button className="tool" title="退出标注 (Esc)" onClick={exitAnnotate}>
@@ -1004,7 +1018,7 @@ export function Overlay({ monitorId }: { monitorId: number }) {
           <button className="tool" title="重新选区 (Delete)" onClick={clearSelection}><Icon name="redo" /></button>
           <button className="tool" title="取消 (Esc)" onClick={() => void call('cancel_capture', { reason: 'close-button' }).catch(() => {})}><Icon name="close" /></button>
           {/* 最常用，放在最右：拖拽结束时光标就在这里 */}
-          <button className="tool" title="复制到剪贴板 (Enter)" onClick={() => runAction('copy')}><Icon name="copy" /></button>
+          <button className="tool" title={isWindows() ? '复制到剪贴板 (Enter / Ctrl+C)' : '复制到剪贴板 (Enter / ⌘C)'} onClick={() => runAction('copy')}><Icon name="copy" /></button>
         </div>
       </div>
       {busy && (

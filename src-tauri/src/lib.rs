@@ -139,8 +139,9 @@ pub fn run() {
                 magnifier_on: AtomicBool::new(false),
                 selftest,
             });
-            // Menu bar app (LSUIElement already keeps it out of the Dock): the
-            // tray is the entry point.
+            // Menu bar app (LSUIElement already keeps it out of the Dock on macOS):
+            // the tray icon is the entry point on all platforms.
+            #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             if selftest {
                 overlay::prewarm(app.handle());

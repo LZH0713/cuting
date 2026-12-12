@@ -21,9 +21,23 @@ pub fn now_ms() -> u128 {
 }
 
 pub fn log_file_path() -> std::path::PathBuf {
-    std::env::var_os("HOME")
-        .map(|h| std::path::PathBuf::from(h).join("Library/Logs/Cuting/app.log"))
-        .unwrap_or_else(std::env::temp_dir)
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME")
+            .map(|h| std::path::PathBuf::from(h).join("Library/Logs/Cuting/app.log"))
+            .unwrap_or_else(|| std::env::temp_dir().join("cuting-app.log"))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .or_else(|| std::env::var_os("APPDATA"))
+            .map(|d| std::path::PathBuf::from(d).join("Cuting").join("logs").join("app.log"))
+            .unwrap_or_else(|| std::env::temp_dir().join("Cuting").join("app.log"))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        std::env::temp_dir().join("cuting-app.log")
+    }
 }
 
 fn open_log_file() -> Option<File> {
@@ -62,17 +76,30 @@ pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Ask macOS `libmalloc` to return freed empty large blocks (e.g., 5K frame
-/// buffers and long-screenshot canvases) to the OS immediately instead of
-/// keeping them cached in `Malloc Large (empty)`.
+/// Ask the platform allocator to return freed empty large blocks (e.g., 5K
+/// frame buffers and long-screenshot canvases) to the OS immediately.
 pub fn release_unused_memory() {
-    unsafe extern "C" {
-        fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+        }
+        // SAFETY: `zone = null` applies to all zones; `goal = 0` releases all
+        // reclaimable empty pages. Standard public API in macOS `<malloc/malloc.h>`.
+        unsafe {
+            malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+        }
     }
-    // SAFETY: `zone = null` applies to all zones; `goal = 0` releases all
-    // reclaimable empty pages. Standard public API in macOS `<malloc/malloc.h>`.
-    unsafe {
-        malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::System::Memory::{GetProcessHeap, HeapCompact, HEAP_FLAGS};
+        // SAFETY: compacting the default process heap is thread-safe and returns
+        // coalesced free blocks to the OS without paging out active code pages.
+        unsafe {
+            if let Ok(heap) = GetProcessHeap() {
+                let _ = HeapCompact(heap, HEAP_FLAGS(0));
+            }
+        }
     }
 }
 

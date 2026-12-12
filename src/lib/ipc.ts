@@ -70,14 +70,19 @@ export interface Settings {
 }
 
 export interface AppInfo {
+  platform: string;
   settings: Settings;
   langs: LangInfo[];
   ocrLanguages: LangInfo[];
+  ocrAvailableLanguages: string[];
   screenCaptureAllowed: boolean;
   defaultSaveDir: string;
   logFile: string;
   version: string;
 }
+
+export const isWindows = (): boolean =>
+  typeof navigator !== 'undefined' && /Windows/i.test(navigator.userAgent);
 
 export interface OcrLine {
   text: string;

@@ -1,13 +1,15 @@
 name: Release
 
-# Pushing a tag `v*` builds the macOS app and publishes a GitHub Release.
-# The updater feed (latest.json) is only produced when the updater signing
-# key is configured (repository secrets):
+# Pushing a tag `v*` builds both macOS (arm64) and Windows (x64) packages,
+# merges the updater manifest (latest.json), and publishes a GitHub Release.
+#
+# Updater feed (latest.json) is produced when the minisign key is configured:
 #   TAURI_SIGNING_PRIVATE_KEY            contents of ~/.tauri/cuting.key
 #   TAURI_SIGNING_PRIVATE_KEY_PASSWORD   empty for a key without a password
-# Optional, to keep screen-recording permission across updates:
+# Optional (macOS only, keeps screen-recording permission across updates):
 #   APPLE_CERTIFICATE_P12                base64 of the Apple Development .p12
 #   APPLE_CERTIFICATE_PASSWORD           the .p12 password
+#   APPLE_SIGNING_IDENTITY               certificate name
 on:
   push:
     tags:
@@ -17,7 +19,7 @@ permissions:
   contents: write
 
 jobs:
-  release:
+  build-macos:
     runs-on: macos-15
     env:
       APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
@@ -40,6 +42,11 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
+      - name: Run frontend and Rust tests
+        run: |
+          npm test
+          cargo test --manifest-path src-tauri/Cargo.toml
+
       - name: Import the code signing certificate
         if: env.APPLE_CERTIFICATE_P12 != ''
         uses: apple-actions/import-codesign-certs@v3
@@ -47,7 +54,7 @@ jobs:
           p12-file-base64: ${{ secrets.APPLE_CERTIFICATE_P12 }}
           p12-password: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
 
-      - name: Build
+      - name: Build macOS bundle
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
@@ -56,8 +63,6 @@ jobs:
           if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then BUNDLES="app updater"; fi
           CONFIG_ARGS=""
           if [ -n "$APPLE_SIGNING_IDENTITY" ]; then
-            # A file path (no spaces) avoids the word-splitting that broke the
-            # inline JSON: the identity name itself contains spaces.
             printf '{"bundle":{"macOS":{"signingIdentity":"%s"}}}' "$APPLE_SIGNING_IDENTITY" > "$RUNNER_TEMP/ci-config.json"
             CONFIG_ARGS="--config $RUNNER_TEMP/ci-config.json"
           fi
@@ -68,27 +73,132 @@ jobs:
         if: env.APPLE_SIGNING_IDENTITY != ''
         run: sh src-tauri/scripts/sign-app.sh src-tauri/target/release/bundle/macos/Cuting.app
 
-      - name: Collect artifacts
+      - name: Stage macOS artifacts
+        run: |
+          mkdir -p release-macos
+          cp -R src-tauri/target/release/bundle/macos/Cuting.app release-macos/
+          ditto -c -k --sequesterRsrc --keepParent release-macos/Cuting.app release-macos/Cuting-macOS-arm64.zip
+          rm -rf release-macos/Cuting.app
+          if ls src-tauri/target/release/bundle/macos/*.app.tar.gz >/dev/null 2>&1; then
+            cp src-tauri/target/release/bundle/macos/Cuting.app.tar.gz release-macos/
+            cp src-tauri/target/release/bundle/macos/Cuting.app.tar.gz.sig release-macos/
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: release-macos/*
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Run frontend and Rust tests
+        shell: pwsh
+        run: |
+          npm test
+          cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Build Windows NSIS installer
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: npm run tauri build -- --bundles nsis
+
+      - name: Stage Windows installer and portable zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release-windows | Out-Null
+
+          $nsisDir = "src-tauri/target/release/bundle/nsis"
+          $installer = Get-ChildItem -Path $nsisDir -Filter "*-setup.exe" | Select-Object -First 1
+          if (-not $installer) {
+            throw "NSIS installer not found in $nsisDir"
+          }
+          Copy-Item $installer.FullName "release-windows/Cuting-Windows-x64-setup.exe"
+
+          $sigPath = "$($installer.FullName).sig"
+          if (Test-Path $sigPath) {
+            Copy-Item $sigPath "release-windows/Cuting-Windows-x64-setup.exe.sig"
+          }
+
+          $portableDir = "release-windows/portable/Cuting"
+          New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
+          Copy-Item "src-tauri/target/release/cuting.exe" "$portableDir/Cuting.exe"
+          if (Test-Path "src-tauri/target/release/WebView2Loader.dll") {
+            Copy-Item "src-tauri/target/release/WebView2Loader.dll" "$portableDir/"
+          }
+          Compress-Archive -Path $portableDir -DestinationPath "release-windows/Cuting-Windows-x64-portable.zip"
+          Remove-Item -Recurse -Force "release-windows/portable"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: release-windows/*
+
+  publish:
+    needs: [build-macos, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-macos
+          path: release
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-windows
+          path: release
+
+      - name: Prepare release notes and unified latest.json
         run: |
           # actions/checkout 的浅克隆不一定带上 annotated tag 对象，%(contents)
           # 会退化为 commit message（v0.2.1 实测踩中）。读说明前先重取 tag。
           git fetch --force origin "refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}"
           VERSION="${GITHUB_REF_NAME#v}"
-          mkdir -p release
-          cp -R src-tauri/target/release/bundle/macos/Cuting.app release/
-          ditto -c -k --sequesterRsrc --keepParent release/Cuting.app release/Cuting-macOS-arm64.zip
-          # 更新说明取自 annotated tag 的 message（`git tag -a vX.Y.Z -m "更新说明"`）；
-          # 轻量 tag（没有 message）退化为指向 commit 的 message。
-          # 注意：`git tag -m` 默认清理会剥离行首 # 的行（如 Markdown 标题），
-          # 标题要保留需加 --cleanup=whitespace。
           git tag -l --format='%(contents)' "$GITHUB_REF_NAME" | sed '/^[[:space:]]*$/d' > release/notes.txt
-          # On macOS the updater artifacts land next to the .app bundle.
-          if ls src-tauri/target/release/bundle/macos/*.app.tar.gz >/dev/null 2>&1; then
-            cp src-tauri/target/release/bundle/macos/Cuting.app.tar.gz release/
-            cp src-tauri/target/release/bundle/macos/Cuting.app.tar.gz.sig release/
-            URL="https://github.com/${{ github.repository }}/releases/download/${GITHUB_REF_NAME}/Cuting.app.tar.gz"
-            jq -n --arg version "$VERSION" --arg url "$URL" --rawfile sig release/Cuting.app.tar.gz.sig --rawfile notes release/notes.txt \
-              '{version: $version, notes: $notes, pub_date: (now | todateiso8601), platforms: { "darwin-aarch64": { signature: $sig, url: $url } } }' > release/latest.json
+
+          BASE_URL="https://github.com/${{ github.repository }}/releases/download/${GITHUB_REF_NAME}"
+          PLATFORMS="{}"
+
+          if [ -f release/Cuting.app.tar.gz ] && [ -f release/Cuting.app.tar.gz.sig ]; then
+            PLATFORMS=$(echo "$PLATFORMS" | jq \
+              --arg url "${BASE_URL}/Cuting.app.tar.gz" \
+              --rawfile sig release/Cuting.app.tar.gz.sig \
+              '. + { "darwin-aarch64": { signature: $sig, url: $url } }')
+          fi
+
+          if [ -f release/Cuting-Windows-x64-setup.exe ] && [ -f release/Cuting-Windows-x64-setup.exe.sig ]; then
+            PLATFORMS=$(echo "$PLATFORMS" | jq \
+              --arg url "${BASE_URL}/Cuting-Windows-x64-setup.exe" \
+              --rawfile sig release/Cuting-Windows-x64-setup.exe.sig \
+              '. + { "windows-x86_64": { signature: $sig, url: $url } }')
+          fi
+
+          if [ "$(echo "$PLATFORMS" | jq 'length')" -gt 0 ]; then
+            jq -n \
+              --arg version "$VERSION" \
+              --rawfile notes release/notes.txt \
+              --argjson platforms "$PLATFORMS" \
+              '{ version: $version, notes: $notes, pub_date: (now | todateiso8601), platforms: $platforms }' > release/latest.json
             cat release/latest.json
           else
             echo "no updater artifacts (configure TAURI_SIGNING_PRIVATE_KEY to enable the update feed)"
@@ -98,6 +208,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          FILES=(release/Cuting-macOS-arm64.zip)
-          [ -f release/latest.json ] && FILES+=(release/latest.json release/Cuting.app.tar.gz release/Cuting.app.tar.gz.sig)
+          FILES=(
+            release/Cuting-macOS-arm64.zip
+            release/Cuting-Windows-x64-setup.exe
+            release/Cuting-Windows-x64-portable.zip
+          )
+          [ -f release/latest.json ] && FILES+=(release/latest.json)
+          [ -f release/Cuting.app.tar.gz ] && FILES+=(release/Cuting.app.tar.gz release/Cuting.app.tar.gz.sig)
+          [ -f release/Cuting-Windows-x64-setup.exe.sig ] && FILES+=(release/Cuting-Windows-x64-setup.exe.sig)
           gh release create "$GITHUB_REF_NAME" --title "Cuting $GITHUB_REF_NAME" --notes-file release/notes.txt "${FILES[@]}"
